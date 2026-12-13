@@ -24,3 +24,9 @@
 - Added ordered page, heading, CSS class, common PII, literal replacement and regex filters with a sample preview. Changes apply on the next import or sync.
 - Added manual group trees, breadcrumbs, multi-selection, rename, duplicate, move, delete, and drag-and-drop. Managed groups reject drops. Copying from one requires an independent snapshot confirmation.
 - Added group tags, categories and governance conditions for Knowledge groups and descendants. Snapshots retain attribution and must pass the source and destination checks.
+
+## 2026-12-12 · Trace links and MCP administration
+
+- Added shareable URLs for workspace pages, individual requests and their decision details. Older trace links load by ID after the request leaves the latest 500 events.
+- Condensed Traces into a conversation list and reading pane. Decision details can overlay the thread or dock alongside it with a draggable, keyboard-adjustable divider.
+- Added a separate admin MCP token in Apps. Agents can inspect retrieval decisions, simulate draft governance rules and publish version-checked changes. Existing MCP tokens retain their original access.
