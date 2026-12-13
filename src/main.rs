@@ -186,6 +186,12 @@ async fn change(
                 .await?;
         }
         "query" => return Ok(Json(engine::ask(&a, &v).await?)),
+        "trace" if a.can("traces") => {
+            let event: V = sqlx::query_scalar("select detail || jsonb_build_object('id',id,'actor',actor,'date',created) from desk_events where org=$1 and id=$2")
+                .bind(&a.org).bind(key).fetch_optional(db()).await?.ok_or(Error(404, "Trace not found"))?;
+            return Ok(Json(event));
+        }
+
         "tokens" if a.app == "Deskbook" => {
             let app = field(&v, "app");
             if app == "MCP" {
