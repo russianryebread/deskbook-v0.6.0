@@ -203,7 +203,7 @@ pub async fn public(Json(v): Json<V>) -> Result<Json<V>> {
     ))
 }
 pub async fn mcp(h: HeaderMap, Json(v): Json<V>) -> Result<Response> {
-    let a = actor(&h).await?;
+    let (a, admin_token) = actor_for(&h, true).await?;
     if a.app != "MCP"
         && !install::configs(&a.org)
             .await?
@@ -216,20 +216,26 @@ pub async fn mcp(h: HeaderMap, Json(v): Json<V>) -> Result<Response> {
         "initialize" => json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"deskbook","version":"1.0.0"}}),
         "notifications/initialized" => return Ok(StatusCode::ACCEPTED.into_response()),
         "ping" => json!({}),
-        "tools/list" => json!({"tools":mcp_tools(&a)}),
+        "tools/list" => json!({"tools":mcp_tools(&a, admin_token)}),
         "tools/call" => {
             let name = field(&v["params"], "name");
             let args = &v["params"]["arguments"];
             let result = match name {
-                "ask" => engine::ask(&a, args).await?,
-                "admin_traces" if mcp_admin(&a) => {
-                    let events: Vec<V> = sqlx::query_scalar("select detail || jsonb_build_object('id',id,'actor',actor,'date',created) from desk_events where org=$1 order by id desc limit 100")
-                        .bind(&a.org).fetch_all(db()).await?;
-                    json!(events)
+                "ask" if !admin_token => engine::ask(&a, args).await?,
+                "admin_traces" if mcp_admin(&a, admin_token) => {
+                    if let Some(id) = args["id"].as_i64() {
+                        let event: V = sqlx::query_scalar("select detail || jsonb_build_object('id',id,'actor',actor,'date',created) from desk_events where org=$1 and id=$2")
+                            .bind(&a.org).bind(id).fetch_optional(db()).await?.ok_or(Error(404, "Trace not found"))?;
+                        event
+                    } else {
+                        let events: Vec<V> = sqlx::query_scalar("select (detail - 'steps' - 'context') || jsonb_build_object('id',id,'actor',actor,'date',created) from desk_events where org=$1 order by id desc limit 100")
+                            .bind(&a.org).fetch_all(db()).await?;
+                        json!(events)
+                    }
                 }
-                "admin_rules" if mcp_admin(&a) => json!({"rules":engine::rules(&a.org).await?,"versions":policy::history(&a.org).await?}),
-                "admin_simulate" if mcp_admin(&a) => engine::simulate(&a.org, args).await?,
-                "admin_publish_rule" if mcp_admin(&a) => {
+                "admin_rules" if mcp_admin(&a, admin_token) => json!({"rules":engine::rules(&a.org).await?,"versions":policy::history(&a.org).await?}),
+                "admin_simulate" if mcp_admin(&a, admin_token) => engine::simulate(&a.org, args).await?,
+                "admin_publish_rule" if mcp_admin(&a, admin_token) => {
                     // Require a version to prevent silently overwriting another administrator's changes.
                     if args["version"].as_i64().is_none() { return Err(BAD); }
                     policy::change(&a, "rules", args).await?;
@@ -246,17 +252,21 @@ pub async fn mcp(h: HeaderMap, Json(v): Json<V>) -> Result<Response> {
 // MCP identities are installation-scoped, so Actor::admin (which is for the
 // Deskbook UI) must not be used here. actor() resolves the current member role
 // on every request, including suspension and installation eligibility.
-fn mcp_admin(a: &Actor) -> bool {
-    a.role == "admin"
+fn mcp_admin(a: &Actor, admin_token: bool) -> bool {
+    admin_token && a.role == "admin"
 }
 
-fn mcp_tools(a: &Actor) -> Vec<V> {
-    let mut tools = vec![
-        json!({"name":"ask","description":"Ask Deskbook","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"thread":{"type":"string"}},"required":["query"]}}),
-    ];
-    if mcp_admin(a) {
+fn mcp_tools(a: &Actor, admin_token: bool) -> Vec<V> {
+    let mut tools = if admin_token {
+        vec![]
+    } else {
+        vec![
+            json!({"name":"ask","description":"Ask Deskbook","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"thread":{"type":"string"}},"required":["query"]}}),
+        ]
+    };
+    if mcp_admin(a, admin_token) {
         tools.extend([
-            json!({"name":"admin_traces","description":"Inspect the 100 most recent workspace query traces, including retrieval decisions and context.","inputSchema":{"type":"object","properties":{}}}),
+            json!({"name":"admin_traces","description":"List the 100 most recent query summaries, or provide id to inspect a full trace including retrieval decisions and context.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"}}}}),
             json!({"name":"admin_rules","description":"List governance rules and version history. Use the latest version id when publishing a rule (0 if no versions exist).","inputSchema":{"type":"object","properties":{}}}),
             json!({"name":"admin_simulate","description":"Preview retrieval and governance decisions for an active member and app; optionally test a draft rule. Use email Guest for anonymous Chatbot.","inputSchema":{"type":"object","properties":{"email":{"type":"string"},"app":{"type":"string"},"query":{"type":"string"},"draft":{"type":"object"}},"required":["email","app","query"]}}),
             json!({"name":"admin_publish_rule","description":"Create or update a governance rule. Supply the current version from admin_rules; id identifies an existing rule. Conditions and children use the same format as governance rules.","inputSchema":{"type":"object","properties":{"version":{"type":"integer"},"id":{"type":"integer"},"name":{"type":"string"},"role":{"type":"string"},"source":{"type":"string"},"app":{"type":"string"},"contains":{"type":"string"},"effect":{"type":"string","enum":["allow","deny"]},"when":{"type":"object"},"children":{"type":"array","items":{"type":"object"}}},"required":["version","name","role","source","app","effect"]}}),
@@ -274,11 +284,12 @@ fn mcp_admin_tools_are_role_scoped() {
         app: "MCP".into(),
         access: Default::default(),
     };
-    assert_eq!(mcp_tools(&actor).len(), 1);
-    assert!(!mcp_admin(&actor));
+    assert_eq!(mcp_tools(&actor, true).len(), 0);
+    assert!(!mcp_admin(&actor, true));
     actor.role = "admin".into();
-    assert_eq!(mcp_tools(&actor).len(), 5);
-    assert!(mcp_admin(&actor));
+    assert_eq!(mcp_tools(&actor, false).len(), 1);
+    assert_eq!(mcp_tools(&actor, true).len(), 4);
+    assert!(mcp_admin(&actor, true));
 }
 
 #[test]

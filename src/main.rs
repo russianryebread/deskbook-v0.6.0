@@ -83,13 +83,24 @@ fn bearer(h: &HeaderMap) -> Result<&str> {
         .ok_or(AUTH)
 }
 async fn actor(h: &HeaderMap) -> Result<Actor> {
+    actor_for(h, false).await.map(|(a, _)| a)
+}
+async fn actor_for(h: &HeaderMap, mcp: bool) -> Result<(Actor, bool)> {
     let (org, email, app): (String, String, String) =
         sqlx::query_as("select org,email,app from desk_sessions where digest=$1 and expires>now()")
             .bind(digest(bearer(h)?))
             .fetch_optional(db())
             .await?
             .ok_or(AUTH)?;
+    let admin_token = app == "MCP-admin";
+    if admin_token && !mcp {
+        return Err(DENY);
+    }
+    let app = if admin_token { "MCP".to_string() } else { app };
     let a = directory::resolve(&org, &email, &app).await?;
+    if admin_token && a.role != "admin" {
+        return Err(DENY);
+    }
     if !matches!(app.as_str(), "Deskbook" | "MCP") {
         let configs = install::configs(&org).await?;
         let item = configs.iter().find(|i| i["name"] == app).ok_or(DENY)?;
@@ -97,7 +108,7 @@ async fn actor(h: &HeaderMap) -> Result<Actor> {
             return Err(DENY);
         }
     }
-    Ok(a)
+    Ok((a, admin_token))
 }
 async fn login(Json(v): Json<V>) -> Result<Json<V>> {
     let org = field(&v, "org").to_lowercase();
@@ -176,7 +187,10 @@ async fn change(
     Json(v): Json<V>,
 ) -> Result<Json<V>> {
     let a = actor(&h).await?;
-    let key = v["id"].as_i64().unwrap_or(0);
+    let key = v["id"]
+        .as_i64()
+        .or_else(|| v["id"].as_str().and_then(|s| s.parse().ok()))
+        .unwrap_or(0);
     match action.as_str() {
         "openrouter-models" if a.admin() => return Ok(Json(install::catalog().await?)),
         "logout" => {
@@ -194,6 +208,12 @@ async fn change(
 
         "tokens" if a.app == "Deskbook" => {
             let app = field(&v, "app");
+            if v["admin"] == true {
+                if !a.admin() || app != "MCP" {
+                    return Err(DENY);
+                }
+                return Ok(Json(json!({"token":a.token("MCP-admin").await?})));
+            }
             if app == "MCP" {
                 if !a.can("chat") {
                     return Err(DENY);
