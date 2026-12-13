@@ -32,7 +32,7 @@ pub fn provider(org: &str) -> String {
     }
 }
 pub fn connections(org: &str) -> V {
-    json!({"Website":config(org,"SITE").is_some(),"Slack":config(org,"SLACK_TOKEN").is_some(),"Salesforce":config(org,"SF_URL").is_some(),"Confluence":config(org,"WIKI_URL").is_some()})
+    json!({"Website":config(org,"SITE").is_some()})
 }
 async fn fetch(req: reqwest::RequestBuilder) -> Result<V> {
     req.send()
@@ -80,100 +80,60 @@ fn parse(raw: &str) -> (String, String, Vec<String>) {
             .collect(),
     )
 }
-fn records(app: &str, data: &V) -> Result<Vec<(String, String)>> {
-    let key = match app {
-        "Slack" => "messages",
-        "Salesforce" => "records",
-        _ => "results",
-    };
-    data[key]
-        .as_array()
-        .ok_or(UPSTREAM)?
-        .iter()
-        .map(|r| {
-            let (title, text) = match app {
-                "Slack" => (field(r, "ts").to_owned(), field(r, "text").to_owned()),
-                "Salesforce" => (field(r, "Id").to_owned(), r.to_string()),
-                _ => (
-                    field(r, "title").to_owned(),
-                    parse(field(&r["body"]["storage"], "value")).1,
-                ),
-            };
-            Ok((title, text))
-        })
-        .collect()
-}
-pub async fn sync(org: &str, v: &V) -> Result<V> {
-    let app = field(v, "source");
-    let get = |k| config(org, k).ok_or(Error(422, "Configure this workspace connection first"));
+async fn crawl(root: reqwest::Url) -> Result<Vec<(String, String)>> {
     let c = client();
     let mut docs = vec![];
-    match app {
-        "Website" => {
-            let root = reqwest::Url::parse(&get("SITE")?).map_err(|_| BAD)?;
-            if root.scheme() != "https" {
-                return Err(BAD);
+    let mut queue = vec![root.clone()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(url) = queue.pop() {
+        if seen.len() >= 12 {
+            break;
+        }
+        if !seen.insert(url.clone()) {
+            continue;
+        }
+        let mut res = c.get(url.clone()).send().await.map_err(|_| UPSTREAM)?;
+        if !res.status().is_success() || res.content_length().unwrap_or(0) > 2000000 {
+            continue;
+        }
+        let mut raw = Vec::new();
+        while let Some(chunk) = res.chunk().await.map_err(|_| UPSTREAM)? {
+            if raw.len() + chunk.len() > 2_000_000 {
+                return Err(UPSTREAM);
             }
-            let mut queue = vec![root.clone()];
-            let mut seen = std::collections::HashSet::new();
-            while let Some(url) = queue.pop() {
-                if seen.len() >= 12 {
-                    break;
-                }
-                if !seen.insert(url.clone()) {
-                    continue;
-                }
-                let res = c.get(url.clone()).send().await.map_err(|_| UPSTREAM)?;
-                if !res.status().is_success() || res.content_length().unwrap_or(0) > 2000000 {
-                    continue;
-                }
-                let (title, body, links) = parse(&res.text().await.map_err(|_| UPSTREAM)?);
-                docs.push((format!("{title} · {url}"), body));
-                for href in links {
-                    if let Ok(mut link) = url.join(&href) {
-                        link.set_fragment(None);
-                        if link.origin() == root.origin() && link.path().starts_with(root.path()) {
-                            queue.push(link)
-                        }
-                    }
+            raw.extend_from_slice(&chunk);
+        }
+        let (title, body, links) = parse(&String::from_utf8_lossy(&raw));
+        docs.push((format!("{title} · {url}"), body));
+        for href in links {
+            if let Ok(mut link) = url.join(&href) {
+                link.set_fragment(None);
+                if link.origin() == root.origin()
+                    && (link.path() == root.path()
+                        || link
+                            .path()
+                            .starts_with(&format!("{}/", root.path().trim_end_matches('/'))))
+                {
+                    queue.push(link)
                 }
             }
         }
-        "Slack" => {
-            docs = records(
-                app,
-                &fetch(
-                    c.get("https://slack.com/api/conversations.history")
-                        .bearer_auth(get("SLACK_TOKEN")?)
-                        .query(&[("channel", get("SLACK_CHANNEL")?)]),
-                )
-                .await?,
-            )?
-        }
-        "Confluence" => {
-            docs = records(
-                app,
-                &fetch(
-                    c.get(get("WIKI_URL")?)
-                        .basic_auth(get("WIKI_USER")?, Some(get("WIKI_TOKEN")?))
-                        .query(&[("expand", "body.storage")]),
-                )
-                .await?,
-            )?
-        }
-        "Salesforce" => {
-            docs = records(
-                app,
-                &fetch(
-                    c.get(get("SF_URL")?)
-                        .bearer_auth(get("SF_TOKEN")?)
-                        .query(&[("q", get("SF_QUERY")?)]),
-                )
-                .await?,
-            )?
-        }
-        _ => return Err(BAD),
     }
+
+    Ok(docs)
+}
+
+pub async fn sync(org: &str, v: &V) -> Result<V> {
+    let app = field(v, "source");
+    if app != "Website" {
+        return Err(BAD);
+    }
+    let url = config(org, "SITE").ok_or(Error(422, "Configure this workspace connection first"))?;
+    let root = reqwest::Url::parse(&url).map_err(|_| BAD)?;
+    if root.scheme() != "https" || root.password().is_some() || !root.username().is_empty() {
+        return Err(BAD);
+    }
+    let docs = crawl(root).await?;
     let mut count = 0;
     for (title, body) in docs {
         if !body.trim().is_empty() && !title.is_empty() {
@@ -184,6 +144,12 @@ pub async fn sync(org: &str, v: &V) -> Result<V> {
             .await?;
             count += 1
         }
+    }
+    if count == 0 {
+        return Err(Error(
+            422,
+            "No readable HTML pages found at the configured URL",
+        ));
     }
     Ok(json!({"count":count}))
 }
@@ -216,83 +182,26 @@ _=>return Ok(Json(json!({"jsonrpc":"2.0","id":v["id"],"error":{"code":-32601,"me
 };
     Ok(Json(json!({"jsonrpc":"2.0","id":v["id"],"result":result})).into_response())
 }
-pub async fn slack(h: HeaderMap, raw: String) -> Result<Json<V>> {
-    use hmac::{Hmac, KeyInit, Mac};
-    let org = env::var("DESK_SLACK_ORG").map_err(|_| DENY)?;
-    let header = |k: &str| h.get(k).and_then(|s| s.to_str().ok()).ok_or(DENY);
-    let ts = header("x-slack-request-timestamp")?;
-    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
-    if now.abs_diff(ts.parse().map_err(|_| DENY)?) > 300 {
-        return Err(DENY);
-    }
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(config(&org, "SLACK_SECRET").ok_or(DENY)?.as_bytes())
-            .unwrap();
-    mac.update(format!("v0:{ts}:{raw}").as_bytes());
-    mac.verify_slice(
-        &hex::decode(
-            header("x-slack-signature")?
-                .strip_prefix("v0=")
-                .ok_or(DENY)?,
-        )
-        .map_err(|_| DENY)?,
-    )
-    .map_err(|_| DENY)?;
-    let v: V = serde_json::from_str(&raw).map_err(|_| BAD)?;
-    if v["type"] == "url_verification" {
-        return Ok(Json(json!({"challenge":v["challenge"]})));
-    }
-    let e = &v["event"];
-    if e["type"] == "app_mention" && !h.contains_key("x-slack-retry-num") {
-        let email = config(&org, &format!("SLACK_USER_{}", field(e, "user"))).ok_or(DENY)?;
-        let role = sqlx::query_scalar("select role from desk_members where org=$1 and email=$2")
-            .bind(&org)
-            .bind(&email)
-            .fetch_optional(db())
-            .await?
-            .ok_or(DENY)?;
-        let token = config(&org, "SLACK_TOKEN").ok_or(DENY)?;
-        tokio::spawn(async move {
-            let e = &v["event"];
-            let q = field(e, "text").split_once('>').map(|p| p.1).unwrap_or("");
-            if let Ok(r) = engine::ask(
-                &Actor {
-                    org,
-                    email,
-                    role,
-                    app: "Slack".into(),
-                },
-                &json!({"query":q,"thread":e.get("thread_ts").unwrap_or(&e["ts"])}),
-            )
-            .await
-            {
-                let _=fetch(client().post("https://slack.com/api/chat.postEphemeral").bearer_auth(token).json(&json!({"channel":e["channel"],"user":e["user"],"text":r["answer"],"mrkdwn":false,"unfurl_links":false}))).await;
-            }
-        });
-    }
-    Ok(Json(json!({"ok":true})))
-}
 #[test]
-fn fixtures() {
+fn website_content() {
+    let (title, body, links) = parse("<title>Example</title><p>About</p><a href='/next'>Next</a>");
+    assert_eq!((title.as_str(), body.as_str()), ("Example", "About"));
+    assert_eq!(links, vec!["/next"]);
+}
+
+#[tokio::test]
+async fn crawl_checks_origin_path_and_cycles() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/docs", listener.local_addr().unwrap());
+    let server=axum::Router::new()
+.route("/docs",axum::routing::get(||async{"<p>First</p><a href='/docs/next'>Next</a><a href='/docsecret'>Other</a><a href='http://127.0.0.1:1/docs'>Outside</a>"}))
+.route("/docs/next",axum::routing::get(||async{"<p>Second</p><a href='/docs#top'>Back</a>"}))
+.route("/docsecret",axum::routing::get(||async{"<p>Outside</p>"}));
+    let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+    let pages = crawl(url.parse().unwrap()).await.unwrap();
+    task.abort();
     assert_eq!(
-        records("Slack", &json!({"messages":[{"ts":"1","text":"Hello"}]})).unwrap()[0].1,
-        "Hello"
-    );
-    assert_eq!(
-        records("Salesforce", &json!({"records":[{"Id":"42"}]})).unwrap()[0].0,
-        "42"
-    );
-    assert_eq!(
-        records(
-            "Confluence",
-            &json!({"results":[{"title":"Wiki","body":{"storage":{"value":"<p>Notes</p>"}}}]})
-        )
-        .unwrap()[0]
-            .1,
-        "Notes"
-    );
-    assert_eq!(
-        parse("<p>About</p><a href='/next'>Next</a>").2,
-        vec!["/next"]
+        pages.iter().map(|p| p.1.as_str()).collect::<Vec<_>>(),
+        ["First", "Second"]
     );
 }

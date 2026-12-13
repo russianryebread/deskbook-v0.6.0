@@ -33,9 +33,9 @@ fn decision(
     match scope {
         "public" => (),
         "internal" if staff => (),
-        "customer" if staff || (a.role == "customer" && !owner.is_empty() && owner == a.email) => {
-            ()
-        }
+        "customer"
+            if a.role == "admin"
+                || (a.role == "customer" && !owner.is_empty() && owner == a.email) => {}
         _ => return ("Restricted classification", vec![]),
     }
     let matched: Vec<_> = rules
@@ -74,6 +74,24 @@ fn excerpt(body: &str, q: &str) -> String {
         })
         .unwrap_or_default()
 }
+// Keep structured identifiers mandatory even when other search terms match.
+fn identifiers(q: &str) -> Vec<String> {
+    q.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .filter(|s| {
+            s.len() >= 4
+                && s.bytes().any(|c| c.is_ascii_digit())
+                && s.bytes().any(|c| c.is_ascii_alphabetic())
+        })
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+#[test]
+fn record_lookup() {
+    assert_eq!(identifiers("Look up order DB-2048?"), ["db-2048"]);
+    assert!(identifiers("What is the warranty?").is_empty());
+}
+
 pub async fn ask(a: &Actor, v: &V) -> Result<V> {
     let q = field(v, "query");
     if q.is_empty() || q.len() > 1500 || a.app.starts_with("Import/") {
@@ -85,7 +103,9 @@ pub async fn ask(a: &Actor, v: &V) -> Result<V> {
         field(v, "thread").chars().take(120).collect()
     };
     let rules = rules(&a.org).await?;
-    let rows=sqlx::query("with terms as (select to_tsquery('english',string_agg(quote_literal(word),' | ')) t from unnest(tsvector_to_array(to_tsvector('english',$2))) word) select id,title,source,scope,owner,body,ts_rank(search,t) score from desk_docs,terms where org=$1 and search @@ t order by score desc,id limit 100").bind(&a.org).bind(q).fetch_all(db()).await?;
+    let rows=sqlx::query("with terms as (select to_tsquery('english',string_agg(quote_literal(word),' | ')) t from unnest(tsvector_to_array(to_tsvector('english',$2))) word) select id,title,source,scope,owner,body,ts_rank(search,t) score from desk_docs,terms where org=$1 and search @@ t
+ and not exists (select 1 from unnest($3::text[]) ref where not ref=any(regexp_split_to_array(lower(title || ' ' || body),'[^a-z0-9-]+')))
+ order by score desc,id limit 100").bind(&a.org).bind(q).bind(identifiers(q)).fetch_all(db()).await?;
     let mut steps = vec![];
     let mut context = vec![];
     for row in rows {
@@ -119,7 +139,7 @@ pub async fn ask(a: &Actor, v: &V) -> Result<V> {
             ),
         }
     };
-    let response = json!({"query":q,"answer":answer,"thread":thread,"status":status,"app":a.app,"sources":context.iter().map(|d|&d["title"]).collect::<Vec<_>>()});
+    let mut response = json!({"query":q,"answer":answer,"thread":thread,"status":status,"app":a.app,"sources":context.iter().map(|d|&d["title"]).collect::<Vec<_>>()});
     let mut trace = response.clone();
     trace["role"] = json!(a.role);
     trace["steps"] = json!(steps);
@@ -135,6 +155,9 @@ pub async fn ask(a: &Actor, v: &V) -> Result<V> {
         .bind(trace)
         .execute(db())
         .await?;
+    if !a.admin() && status == "Blocked" {
+        response["status"] = json!("No matches")
+    }
     Ok(response)
 }
 pub async fn seed() -> Result<()> {
@@ -165,19 +188,19 @@ pub async fn seed() -> Result<()> {
             "public",
         ),
         (
-            "Salesforce",
+            "Markdown",
             "Order DB-2048",
             "Order DB-2048 shipped on Monday to Denver. Delivery is scheduled for Thursday.",
             "customer",
         ),
         (
-            "Confluence",
+            "Markdown",
             "Checkout troubleshooting",
             "If checkout fails, verify the billing address before retrying the purchase.",
             "internal",
         ),
         (
-            "Slack",
+            "Markdown",
             "Quarterly planning",
             "Quarterly planning starts on March 4. Submit team goals by Friday.",
             "internal",
@@ -187,10 +210,9 @@ pub async fn seed() -> Result<()> {
     }
     for (name, source, role) in [
         ("Staff handbook", "Markdown", "employee"),
-        ("Support knowledge", "Confluence", "employee"),
         ("Product information", "Website", "*"),
         ("Admin review", "*", "admin"),
-        ("Order lookup", "Salesforce", "customer"),
+        ("Order lookup", "Markdown", "customer"),
     ] {
         add_rule(
             "demo",
@@ -202,14 +224,14 @@ pub async fn seed() -> Result<()> {
         (
             "employee",
             "user@example.com",
-            "Slack",
+            "Deskbook",
             "When does quarterly planning start?",
             1,
         ),
         (
             "employee",
             "user@example.com",
-            "Slack",
+            "Deskbook",
             "How much PTO do I have?",
             1,
         ),
@@ -230,7 +252,7 @@ pub async fn seed() -> Result<()> {
         (
             "employee",
             "user@example.com",
-            "Salesforce",
+            "MCP",
             "Why did checkout fail?",
             3,
         ),

@@ -112,8 +112,12 @@ async fn login(Json(v): Json<V>) -> Result<Json<V>> {
 async fn state(h: HeaderMap) -> Result<Json<V>> {
     let a = actor(&h).await?;
     let mut data = json!({"org":a.org,"email":a.email,"role":a.role,"app":a.app,"model":apps::provider(&a.org)});
-    let events:Vec<V>=sqlx::query_scalar("select (case when $2 then detail else detail - 'steps' - 'context' end) || jsonb_build_object('id',id,'actor',actor,'date',created) from desk_events where org=$1 and ($2 or (actor=$3 and $4='Deskbook')) order by id desc limit 500").bind(&a.org).bind(a.admin()|| (a.app=="Deskbook"&&a.role=="analyst")).bind(&a.email).bind(&a.app).fetch_all(db()).await?;
+    let events:Vec<V>=sqlx::query_scalar("select (case when $2 then detail else (detail - 'steps' - 'context') || (case when detail->>'status'='Blocked' then jsonb_build_object('status','No matches') else '{}'::jsonb end) end) || jsonb_build_object('id',id,'actor',actor,'date',created) from desk_events where org=$1 and ($2 or (actor=$3 and $4='Deskbook')) order by id desc limit 500").bind(&a.org).bind(a.admin()|| (a.app=="Deskbook"&&a.role=="analyst")).bind(&a.email).bind(&a.app).fetch_all(db()).await?;
     data["events"] = json!(events);
+    if a.role == "executive" && a.app == "Deskbook" {
+        let metrics:Vec<V>=sqlx::query_scalar("select jsonb_build_object('status',detail->>'status','app',detail->>'app') from desk_events where org=$1 order by id desc limit 500").bind(&a.org).fetch_all(db()).await?;
+        data["metrics"] = json!(metrics);
+    }
     if a.admin() {
         let docs: Vec<V> = sqlx::query_scalar(
             "select to_jsonb(d)-'org'-'search' from desk_docs d where org=$1 order by id desc",
@@ -172,7 +176,12 @@ async fn change(
         "query" => return Ok(Json(engine::ask(&a, &v).await?)),
         "tokens" if a.app == "Deskbook" => {
             let app = field(&v, "app");
-            if app.is_empty() || app == "Deskbook" || app.len() > 80 {
+            if app.is_empty()
+                || app == "Deskbook"
+                || app == "Chatbot"
+                || app.len() > 80
+                || (!a.admin() && app != "MCP")
+            {
                 return Err(BAD);
             }
             return Ok(Json(json!({"token":a.token(app).await?})));
@@ -285,7 +294,6 @@ async fn main() {
                 router.post("/login", login);
                 router.get("/state", state);
                 router.post("/mcp", apps::mcp);
-                router.post("/slack/events", apps::slack);
                 router.post("/public/chat", apps::public);
                 router.post("/{action}", change);
             });
