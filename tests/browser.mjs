@@ -30,7 +30,7 @@ try {
       .getByText("Browser test deny", { exact: true })
       .first()
       .locator("..")
-      .getByRole("button")
+      .getByRole("button", { name: "Remove rule" })
       .click();
     await click("Remove");
     await page
@@ -52,15 +52,28 @@ try {
   await click("Send");
   await page.getByText("Blocked", { exact: true }).waitFor();
   await click("Traces");
-  await page.getByText("PTO deskbooktest").first().click();
-  await page.getByText("Explicit denial").first().waitFor();
-  await snap("trace");
-  await click("Governance");
   await page
-    .getByText("Browser test deny")
+    .locator(".inbox section")
+    .first()
+    .getByText("PTO deskbooktest")
+    .first()
+    .click();
+  await page
+    .locator(".bubble")
     .first()
     .locator("..")
     .getByRole("button")
+    .click();
+  await page.getByText("Explicit denial").first().waitFor();
+  await page.waitForTimeout(350);
+  await snap("trace");
+  await page.keyboard.press("Escape");
+  await click("Governance");
+  await page
+    .getByText("Browser test deny", { exact: true })
+    .first()
+    .locator("..")
+    .getByRole("button", { name: "Remove rule" })
     .click();
   await click("Remove");
   await page
@@ -76,14 +89,12 @@ try {
   await click("Knowledge");
   await click("Import Markdown");
   const title = "Sample " + Date.now();
-  await page
-    .locator("input[type=file]")
-    .setInputFiles({
-      name: title + ".md",
-      mimeType: "text/markdown",
-      buffer: Buffer.from("# Demo\nImport verification"),
-    });
-  await page.locator("textarea").waitFor();
+  await page.locator("input[type=file]").setInputFiles({
+    name: title + ".md",
+    mimeType: "text/markdown",
+    buffer: Buffer.from("# Demo\nImport verification"),
+  });
+  await page.locator("textarea[name=body]").waitFor();
   await page
     .getByRole("dialog")
     .getByRole("button", { name: "Import Markdown" })

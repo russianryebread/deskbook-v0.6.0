@@ -1,3 +1,4 @@
+import { Editor, Members, Apps, History, Tree, describe } from "./settings";
 import React, { useState, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -24,6 +25,7 @@ import {
   IconShieldCheck,
   IconLock,
   IconMessageCircle,
+  IconSettings,
   IconCode,
   IconActivity,
 } from "@tabler/icons-react";
@@ -47,7 +49,7 @@ const nav = {
   Apps: IconPlug,
   Members: IconUsers,
 };
-const roles = ["employee", "customer", "analyst", "executive", "admin"];
+
 const form = (e) => Object.fromEntries(new FormData(e.currentTarget));
 function Logo() {
   return (
@@ -172,7 +174,7 @@ function Flow({ r }) {
     </div>
   );
 }
-function Rules({ data, remove }) {
+function Rules({ data, remove, open }) {
   return (
     <>
       <div className="panel line">
@@ -185,11 +187,18 @@ function Rules({ data, remove }) {
           </p>
         </div>
       </div>
+      <History data={data} open={open} />
       {data.rules.map((r) => (
         <div key={r.id} className="panel">
           <div className="line">
             <Status value={r.effect} />
             <b>{r.name}</b>
+            <Button
+              variant="outline"
+              onClick={() => open("Edit rule", "rules", r)}
+            >
+              Edit
+            </Button>
             <Button
               className="ml-auto"
               variant="ghost"
@@ -200,50 +209,10 @@ function Rules({ data, remove }) {
             </Button>
           </div>
           <Flow r={r} />
+          <Tree rule={r} />
         </div>
       ))}
     </>
-  );
-}
-function RuleForm({ data }) {
-  const [r, set] = useState({
-    role: "employee",
-    source: "Markdown",
-    app: "Deskbook",
-    effect: "allow",
-  });
-  return (
-    <div
-      className="stack"
-      onChange={(e) => set({ ...r, [e.target.name]: e.target.value })}
-    >
-      <Field label="Rule name" name="name" required />
-      <div className="pair">
-        <Field name="role" label="Who" list={[...roles, "anonymous", "*"]} />
-        <Field
-          name="app"
-          label="Interface"
-          list={["Deskbook", "Chatbot", "MCP", "*"]}
-        />
-      </div>
-      <Field name="contains" label="Query contains (optional)" />
-      <div className="pair">
-        <Field
-          label="Source"
-          name="source"
-          list={[
-            ...new Set([
-              "Markdown",
-              "Website",
-              ...data.docs.map((d) => d.source),
-              "*",
-            ]),
-          ]}
-        />
-        <Field label="Decision" name="effect" list={["allow", "deny"]} />
-      </div>
-      <Flow r={r} />
-    </div>
   );
 }
 function DocumentForm({ item = {} }) {
@@ -300,6 +269,14 @@ function DocumentForm({ item = {} }) {
           required
         />
       )}
+      <label>
+        Metadata (JSON text values)
+        <textarea
+          rows={2}
+          name="metadata"
+          defaultValue={JSON.stringify(item.metadata || {})}
+        />
+      </label>
       <p>
         Matching source and title updates the existing document. Access still
         requires an allow rule.
@@ -378,7 +355,7 @@ function Activity({ data, go, open }) {
               <p>Access requires a matching grant.</p>
             </div>
           </div>
-          {data.rules && (
+          {data.permissions.includes("governance") && (
             <button className="row" onClick={() => go("Governance")}>
               {data.rules.length} active rules
               <IconArrowRight className="ml-auto" />
@@ -481,14 +458,22 @@ function Inspect({ e }) {
             {s.source} · {s.scope} · Rank {s.score.toFixed(3)}
           </p>
           <Status value={s.reason} />
-          {s.rules.map((r) => (
-            <div key={r.id} className="mt-2">
+          {s.rules.map((r, j) => (
+            <div key={j} className="mt-2">
               {r.name}
               <Flow r={r} />
+              {r.path?.map((x, n) => (
+                <div className="tree" key={n}>
+                  {x.name} {describe(x.when)} · {x.effect}
+                </div>
+              ))}
+              {r.assigned === false && <p>Outside assigned grants</p>}
             </div>
           ))}
         </div>
       ))}
+      <b>Citations</b>
+      <p>{e.sources.join(" · ") || "None"}</p>
       <b>Model · {e.model}</b>
       {e.context?.map((c, i) => (
         <details key={i}>
@@ -501,6 +486,97 @@ function Inspect({ e }) {
     </div>
   );
 }
+function Inbox({
+  events,
+  log,
+  current,
+  select,
+  filter,
+  search,
+  status,
+  limit,
+}) {
+  const key = (e) => JSON.stringify([e.actor, e.app, e.thread]);
+  const [thread, choose] = useState(current ? key(current) : null);
+  const conversations = [...new Set(log.map(key))];
+  const active = conversations.includes(thread) ? thread : conversations[0];
+  const turns = events.filter((e) => key(e) === active).reverse();
+  return (
+    <>
+      <div className="line">
+        <Input
+          type="search"
+          placeholder="Search conversations, users or apps"
+          value={filter}
+          onChange={(e) => search(e.target.value)}
+        />
+        <select
+          aria-label="Status"
+          value={status}
+          onChange={(e) => limit(e.target.value)}
+        >
+          <option value="">All statuses</option>
+          {["Answered", "Blocked", "No matches", "Failed"].map((s) => (
+            <option key={s}>{s}</option>
+          ))}
+        </select>
+      </div>
+      <div className="inbox">
+        <section>
+          <h2>Conversations · {conversations.length}</h2>
+          {conversations.map((k) => {
+            const e = log.find((e) => key(e) === k);
+            return (
+              <button
+                key={k}
+                className={active === k ? "picked" : ""}
+                onClick={() => choose(k)}
+              >
+                <p className="truncate">{e.actor}</p>
+                <b className="block truncate">{e.query}</b>
+                <div className="line">
+                  <Status value={e.status} />
+                  <p className="ml-auto">{date(e.date)}</p>
+                </div>
+              </button>
+            );
+          })}
+        </section>
+        <section key={active}>
+          {turns.length ? (
+            <>
+              <div className="line">
+                <b>{turns[0].actor}</b>
+                <Badge variant="secondary">{turns[0].app}</Badge>
+              </div>
+              <p>Select an answer to inspect its decision path.</p>
+              <Thread
+                events={turns}
+                selected={current?.id}
+                choose={(e) => select(e.id)}
+              />
+            </>
+          ) : (
+            <p>No matching conversations.</p>
+          )}
+        </section>
+      </div>
+      <Dialog
+        open={!!current}
+        onOpenChange={(v) => {
+          if (!v) select();
+        }}
+      >
+        <DialogContent className="drawer">
+          <DialogTitle>Response trace</DialogTitle>
+          <DialogDescription>{current?.query}</DialogDescription>
+          {current && <Inspect e={current} />}
+        </DialogContent>
+      </Dialog>
+    </>
+  );
+}
+
 async function api(path, body) {
   const res = await fetch("/api/" + path, {
     method: body ? "POST" : "GET",
@@ -555,6 +631,13 @@ function App() {
     fail("");
     notify("");
     try {
+      if (path === "documents") {
+        try {
+          body.metadata = JSON.parse(body.metadata || "{}");
+        } catch {
+          throw Error("Enter metadata as a JSON object");
+        }
+      }
       const result = path ? await api(path, body) : null;
       if (path === "login") sessionStorage.token = result.token;
       if (path === "logout") {
@@ -573,9 +656,11 @@ function App() {
       set(d);
       if (!page)
         go(
-          d.docs || ["executive", "analyst"].includes(d.role)
+          d.permissions.some((p) => ["reports", "traces"].includes(p))
             ? "Overview"
-            : "Chat",
+            : d.permissions.includes("chat")
+              ? "Chat"
+              : "Apps",
         );
     } catch (e) {
       fail(e.message);
@@ -589,16 +674,13 @@ function App() {
   if (!data)
     return <Gate busy={busy} login={(v) => run("login", v)} error={error} />;
   const { events, docs, role, email } = data;
-  const admin = !!docs,
-    audit = admin || role === "analyst";
-  const visible = admin
-    ? Object.keys(nav)
-    : [
-        ...(["analyst", "executive"].includes(role) ? ["Overview"] : []),
-        ...(audit ? ["Traces"] : []),
-        "Chat",
-        "Apps",
-      ];
+  const can = (k) => data.permissions.includes(k),
+    audit = can("traces");
+  const visible = Object.keys(nav).filter((p) =>
+    p === "Overview"
+      ? audit || can("reports")
+      : p === "Apps" || can(p.toLowerCase()),
+  );
   const match = (x) => x.toLowerCase().includes(filter.toLowerCase());
   const log = events.filter(
     (e) =>
@@ -615,7 +697,7 @@ function App() {
     Knowledge: ["Import Markdown", "documents"],
     Governance: ["New rule", "rules"],
     Members: ["Add member", "members"],
-    Apps: ["Create token", "tokens"],
+    Apps: can("apps") ? ["Create app", "install"] : null,
   }[page];
   const settings = modal?.action;
   return (
@@ -712,12 +794,12 @@ function App() {
                 <IconPlus />
                 New chat
               </Button>
-            ) : (
+            ) : can("chat") ? (
               <Button onClick={() => go("Chat")}>
                 <IconMessages />
                 Ask Deskbook
               </Button>
-            )}
+            ) : null}
           </div>
           {error && !modal && <strong role="alert">{error}</strong>}
           {notice && <p role="status">{notice}</p>}
@@ -728,7 +810,9 @@ function App() {
               open={view}
             />
           )}
-          {page === "Governance" && <Rules data={data} remove={remove} />}
+          {page === "Governance" && (
+            <Rules data={data} remove={remove} open={open} />
+          )}
           {page === "Knowledge" && (
             <>
               <Input
@@ -775,73 +859,32 @@ function App() {
               </div>
             </>
           )}
-          {page === "Members" && (
-            <div className="panel">
-              {data.members.map((m) => (
-                <div className="row" key={m.email}>
-                  {m.email}
-                  <Badge variant="secondary" className="ml-auto">
-                    {m.role}
-                  </Badge>
-                </div>
-              ))}
-            </div>
+          {page === "Members" && <Members data={data} open={open} />}
+          {page === "Traces" && (
+            <Inbox
+              {...{
+                events,
+                log,
+                current,
+                select,
+                filter,
+                search,
+                status,
+                limit,
+              }}
+            />
           )}
-          {page === "Traces" &&
-            (current ? (
-              <>
-                <Button
-                  variant="outline"
-                  className="self-start"
-                  onClick={() => select()}
-                >
-                  ← All traces
-                </Button>
-                <div className="panes items-start">
-                  <div className="stack">
-                    <Thread
-                      events={events
-                        .filter(
-                          (e) =>
-                            e.actor === current.actor &&
-                            e.app === current.app &&
-                            e.thread === current.thread,
-                        )
-                        .reverse()}
-                      selected={selected}
-                      choose={(e) => select(e.id)}
-                    />
-                  </div>
-                  <Inspect e={current} />
-                </div>
-              </>
-            ) : (
-              <>
-                <div className="line">
-                  <Input
-                    type="search"
-                    placeholder="Search conversations, users or apps"
-                    value={filter}
-                    onChange={(e) => search(e.target.value)}
-                  />
-                  <select
-                    aria-label="Status"
-                    value={status}
-                    onChange={(e) => limit(e.target.value)}
-                  >
-                    <option value="">All statuses</option>
-                    {["Answered", "Blocked", "No matches", "Failed"].map(
-                      (s) => (
-                        <option key={s}>{s}</option>
-                      ),
-                    )}
-                  </select>
-                </div>
-                <div className="panel">
-                  <Log events={log} open={view} />
-                </div>
-              </>
-            ))}
+          {page === "Chat" && can("apps") && (
+            <details className="panel">
+              <summary>
+                <IconSettings className="inline mr-2" size={18} />
+                Model settings
+              </summary>
+              <div className="stack mt-5">
+                <Apps models {...{ data, open, run, busy }} />
+              </div>
+            </details>
+          )}
           {page === "Chat" && (
             <div className="stack max-w-3xl w-full mx-auto">
               <div className="line">
@@ -914,68 +957,7 @@ function App() {
               </form>
             </div>
           )}
-          {page === "Apps" && (
-            <div className="grid lg:grid-cols-2 gap-4">
-              {[
-                ...(admin
-                  ? [
-                      [
-                        IconMarkdown,
-                        "Markdown",
-                        "Import a file or paste text.",
-                        "Import",
-                        () => open("Import Markdown", "documents"),
-                      ],
-                      [
-                        IconWorld,
-                        "Website",
-                        data.connections.Website
-                          ? "Index up to 12 pages as internal documents."
-                          : "Set DESK_" +
-                            data.org.toUpperCase().replaceAll("-", "_") +
-                            "_SITE to an approved HTTPS root and restart Deskbook.",
-                        "Sync website",
-                        () => run("sync", { source: "Website" }),
-                      ],
-                    ]
-                  : []),
-                [
-                  IconMessages,
-                  "Chat",
-                  "Ask questions using your workspace identity.",
-                  "Open chat",
-                  () => go("Chat"),
-                ],
-                [
-                  IconCode,
-                  "MCP",
-                  location.origin + "/api/mcp",
-                  "Create MCP token",
-                  () => open("MCP token", "tokens"),
-                ],
-              ].map(([Icon, name, desc, button, click]) => (
-                <div className="panel stack" key={name}>
-                  <div className="line">
-                    <span className="tile">
-                      <Icon />
-                    </span>
-                    <h2>{name}</h2>
-                  </div>
-                  <p>{desc}</p>
-                  <Button
-                    variant="outline"
-                    className="self-start mt-auto"
-                    disabled={
-                      busy || (name === "Website" && !data.connections.Website)
-                    }
-                    onClick={click}
-                  >
-                    {button}
-                  </Button>
-                </div>
-              ))}
-            </div>
-          )}
+          {page === "Apps" && <Apps {...{ data, open, run, busy }} />}
         </article>
       </main>
       <Dialog
@@ -987,78 +969,53 @@ function App() {
           }
         }}
       >
-        <DialogContent className="max-h-[90dvh] overflow-y-auto">
+        <DialogContent className="editor max-h-[90dvh] overflow-y-auto">
           <DialogTitle>{modal?.title}</DialogTitle>
           <DialogDescription className="sr-only">
             Workspace {data.org}
           </DialogDescription>
-          {modal && (
-            <form
-              className="stack"
-              onSubmit={(e) => {
-                e.preventDefault();
-                run(settings, { ...form(e), id: modal.item?.id });
-              }}
-            >
-              {settings === "documents" && <DocumentForm item={modal.item} />}
-              {settings === "rules" && <RuleForm data={data} />}
-              {settings === "members" && (
-                <>
-                  <Field label="Email" type="email" name="email" required />
-                  <Field label="Role" name="role" list={roles} />
-                  <Field
-                    label="Password (10–72 bytes)"
-                    type="password"
-                    name="password"
-                    minLength={10}
-                    required
-                  />
-                </>
-              )}
-              {settings === "tokens" && (
-                <>
-                  <Field
-                    label="App name"
-                    name="app"
-                    readOnly={!admin}
-                    defaultValue="MCP"
-                    required
-                  />
+          {modal &&
+            !["copy", "documents", "remove-document"].includes(settings) && (
+              <Editor {...{ data, api, modal, run, busy, error }} />
+            )}
+          {modal &&
+            ["copy", "documents", "remove-document"].includes(settings) && (
+              <form
+                className="stack"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  run(settings, { ...form(e), id: modal.item?.id });
+                }}
+              >
+                {settings === "documents" && <DocumentForm item={modal.item} />}
+                {settings === "copy" && (
+                  <>
+                    <p>Copy this bearer token now. It expires in 8 hours.</p>
+                    <textarea
+                      readOnly
+                      value={modal.item.token}
+                      onFocus={(e) => e.target.select()}
+                    />
+                  </>
+                )}
+                {settings.startsWith("remove") && (
                   <p>
-                    Expires in 8 hours. Use MCP for model clients.
-                    {admin &&
-                      " Prefix a custom ingestion app with Import/ to enable internal uploads."}
+                    Remove {modal.item.name || modal.item.title} from this
+                    workspace? Existing traces will be retained.
                   </p>
-                </>
-              )}
-              {settings === "copy" && (
-                <>
-                  <p>Copy this bearer token now. It expires in 8 hours.</p>
-                  <textarea
-                    readOnly
-                    value={modal.item.token}
-                    onFocus={(e) => e.target.select()}
-                  />
-                </>
-              )}
-              {settings.startsWith("remove") && (
-                <p>
-                  Remove {modal.item.name || modal.item.title} from this
-                  workspace? Existing traces will be retained.
-                </p>
-              )}
-              {error && <strong role="alert">{error}</strong>}
-              {settings !== "copy" && (
-                <Button type="submit" disabled={busy}>
-                  {settings.startsWith("remove")
-                    ? "Remove"
-                    : modal.item
-                      ? "Save changes"
-                      : modal.title}
-                </Button>
-              )}
-            </form>
-          )}
+                )}
+                {error && <strong role="alert">{error}</strong>}
+                {settings !== "copy" && (
+                  <Button type="submit" disabled={busy}>
+                    {settings.startsWith("remove")
+                      ? "Remove"
+                      : modal.item
+                        ? "Save changes"
+                        : modal.title}
+                  </Button>
+                )}
+              </form>
+            )}
         </DialogContent>
       </Dialog>
     </div>
