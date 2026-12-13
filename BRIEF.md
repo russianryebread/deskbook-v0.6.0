@@ -4,11 +4,17 @@
 
 Deskbook a multi-tenant data governance and visibility platform. Its purpose is to ingest, index, and easily surface an organization's data to authorized people who need it.
 
+## First release
+
+The first release covers Markdown and website ingestion, governed chat, MCP, a TypeScript SDK, and conversation traces. The admin workspace uses the [shadcn/ui preset b5ptVdv1Wq](https://ui.shadcn.com/create?preset=b5ptVdv1Wq) with Base Rhea components, Mist colors, Figtree, Oxanium, and Tabler icons. See [README.md](README.md) for local setup and access rules.
+
+Slack, Confluence, Salesforce, voice, and automated alerts remain future extensions in the broader product brief below.
+
 ## Technical Architecture
 - Laravel Rust (laravel.com/rust/docs)
 - PostgreSQL
 - RAG
-- TailwindCSS / ShadCDN UI (https://ui.shadcn.com/create?preset=b5ptVdv1Wq)
+- Tailwind CSS / shadcn/ui (https://ui.shadcn.com/create?preset=b5ptVdv1Wq)
 - This is a platform: A small core, supporting a robust two-way plugin architecture:
   - Built-in and custom "ingestion" apps that can connect to and ingest knowledge from any platform, knowledge base, website, or API:
     - Slack
