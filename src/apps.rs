@@ -220,41 +220,43 @@ pub async fn mcp(h: HeaderMap, Json(v): Json<V>) -> Result<Response> {
         "tools/call" => {
             let name = field(&v["params"], "name");
             let args = &v["params"]["arguments"];
-            if !(name == "ask" && !admin_token || mcp_admin(&a, admin_token) && ["admin_traces", "admin_rules", "admin_simulate", "admin_publish_rule"].contains(&name)) {
-                return Ok(Json(json!({"jsonrpc":"2.0","id":v["id"],"error":{"code":-32601,"message":"Unknown tool"}})).into_response());
-            }
-            let result: Result<V> = async { Ok(match name {
-                "ask" if !admin_token => engine::ask(&a, args).await?,
-                "admin_traces" if mcp_admin(&a, admin_token) => {
-                    if args.get("id").is_some() && !args["id"].as_i64().is_some_and(|id| id > 0) { return Err(BAD); }
-                    if let Some(id) = args["id"].as_i64() {
-                        let event: V = sqlx::query_scalar("select detail || jsonb_build_object('id',id,'actor',actor,'date',created) from desk_events where org=$1 and id=$2")
-                            .bind(&a.org).bind(id).fetch_optional(db()).await?.ok_or(Error(404, "Trace not found"))?;
-                        event
-                    } else {
-                        let events: Vec<V> = sqlx::query_scalar("select (detail - 'steps' - 'context') || jsonb_build_object('id',id,'actor',actor,'date',created) from desk_events where org=$1 order by id desc limit 100")
-                            .bind(&a.org).fetch_all(db()).await?;
-                        json!(events)
-                    }
-                }
-                "admin_rules" if mcp_admin(&a, admin_token) => policy::current(&a.org).await?,
-                "admin_simulate" if mcp_admin(&a, admin_token) => engine::simulate(&a.org, args).await?,
-                "admin_publish_rule" if mcp_admin(&a, admin_token) => {
-                    // Require a version to prevent silently overwriting another administrator's changes.
-                    validate_publish(args)?;
-                    policy::change(&a, "rules", args).await?;
-                    policy::current(&a.org).await?
-                }
-                _ => unreachable!(),
-            }) }.await;
+            let result = call_tool(&a, admin_token, name, args).await;
             match result {
-                Ok(value) => json!({"content":[{"type":"text","text":value.to_string()}]}),
+                Ok(Some(value)) => json!({"content":[{"type":"text","text":value.to_string()}]}),
+                Ok(None) => return Ok(Json(json!({"jsonrpc":"2.0","id":v["id"],"error":{"code":-32601,"message":"Unknown tool"}})).into_response()),
+                Err(e) if name == "ask" && !admin_token => return Err(e),
                 Err(e) => json!({"isError":true,"content":[{"type":"text","text":e.1}]}),
             }
         }
         _ => return Ok(Json(json!({"jsonrpc":"2.0","id":v["id"],"error":{"code":-32601,"message":"Unknown method"}})).into_response()),
     };
     Ok(Json(json!({"jsonrpc":"2.0","id":v["id"],"result":result})).into_response())
+}
+async fn call_tool(a: &Actor, admin_token: bool, name: &str, args: &V) -> Result<Option<V>> {
+    let value = match name {
+        "ask" if !admin_token => engine::ask(a, args).await?,
+        "admin_traces" if mcp_admin(a, admin_token) => {
+            if args.get("id").is_some() && !args["id"].as_i64().is_some_and(|id| id > 0) {
+                return Err(BAD);
+            }
+            if let Some(id) = args["id"].as_i64() {
+                trace(&a.org, id).await?
+            } else {
+                let events: Vec<V> = sqlx::query_scalar("select (detail - 'steps' - 'context') || jsonb_build_object('id',id,'actor',actor,'date',created) from desk_events where org=$1 order by id desc limit 100")
+                    .bind(&a.org).fetch_all(db()).await?;
+                json!(events)
+            }
+        }
+        "admin_rules" if mcp_admin(a, admin_token) => policy::current(&a.org).await?,
+        "admin_simulate" if mcp_admin(a, admin_token) => engine::simulate(&a.org, args).await?,
+        "admin_publish_rule" if mcp_admin(a, admin_token) => {
+            validate_publish(args)?;
+            policy::change(a, "rules", args).await?;
+            policy::current(&a.org).await?
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(value))
 }
 fn validate_publish(args: &V) -> Result<()> {
     if !args["version"].as_i64().is_some_and(|v| v >= 0)

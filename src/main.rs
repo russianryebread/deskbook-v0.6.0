@@ -186,6 +186,10 @@ async fn state(h: HeaderMap) -> Result<Json<V>> {
     }
     Ok(Json(data))
 }
+async fn trace(org: &str, id: i64) -> Result<V> {
+    Ok(sqlx::query_scalar("select detail || jsonb_build_object('id',id,'actor',actor,'date',created) from desk_events where org=$1 and id=$2")
+        .bind(org).bind(id).fetch_optional(db()).await?.ok_or(Error(404, "Trace not found"))?)
+}
 async fn change(
     h: HeaderMap,
     axum::extract::Path(action): axum::extract::Path<String>,
@@ -207,9 +211,7 @@ async fn change(
         "openrouter-models" if a.admin() => return Ok(Json(install::catalog().await?)),
         "query" => return Ok(Json(engine::ask(&a, &v).await?)),
         "trace" if a.can("traces") => {
-            let event: V = sqlx::query_scalar("select detail || jsonb_build_object('id',id,'actor',actor,'date',created) from desk_events where org=$1 and id=$2")
-                .bind(&a.org).bind(key).fetch_optional(db()).await?.ok_or(Error(404, "Trace not found"))?;
-            return Ok(Json(event));
+            return Ok(Json(trace(&a.org, key).await?));
         }
 
         "tokens" if a.app == "Deskbook" => {
