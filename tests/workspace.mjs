@@ -179,6 +179,8 @@ try {
   assert(
     (await api("state")).installs.find((i) => i.id === installation.id).next,
   );
+  await api("install", { ...site, ...installation, exclude: "*/skip\n*/page" });
+  assert.equal((await api("sync", installation)).removed, 1);
   await api("pause", installation);
   await api("sync", installation, admin, 409);
   const custom = await api("install", {

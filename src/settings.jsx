@@ -1,3 +1,4 @@
+import { Filters } from "./filters";
 import React, { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -135,6 +136,11 @@ function options(d) {
   return {
     role: [...roles(d), "anonymous"],
     group: entries(d, "group"),
+    knowledge: d.knowledgeGroups.map((g) => [g.slug, g.name + " · /" + g.slug]),
+    tag: [...new Set(d.knowledgeGroups.flatMap((g) => g.tags))],
+    category: [
+      ...new Set(d.knowledgeGroups.map((g) => g.category).filter(Boolean)),
+    ],
     member: d.members.map((x) => x.email),
     source: [
       ...new Set([
@@ -232,7 +238,15 @@ function Expr({ x, set, remove, opts }) {
     <div className="line term">
       <Pick
         label="Field"
-        list={[...Object.keys(opts), "metadata", "query"]}
+        list={[...Object.keys(opts), "metadata", "query"].map((k) => [
+          k,
+          {
+            group: "Member group",
+            knowledge: "Knowledge group and descendants",
+            tag: "Knowledge tag",
+            category: "Knowledge category",
+          }[k] || k,
+        ])}
         value={x.field}
         set={(field) => set({ field, value: "" })}
       />
@@ -246,7 +260,7 @@ function Expr({ x, set, remove, opts }) {
           />
         </label>
       )}
-      {opts[x.field] ? (
+      {opts[x.field]?.length ? (
         <Pick
           label="Equals"
           list={opts[x.field]}
@@ -701,62 +715,126 @@ const icons = {
   Anthropic: IconRobot,
 };
 function OpenRouterModels({ api, item, set }) {
-  const [models, setModels] = useState(null),
-    [error, fail] = useState(""),
+  const [models, setModels] = useState([]),
+    [status, report] = useState(""),
     [retry, refresh] = useState(0),
-    [q, search] = useState("");
+    [visible, toggle] = useState(false),
+    [active, highlight] = useState(-1);
+  const value = item.model || "";
   React.useEffect(() => {
     let live = true;
-    fail("");
+    report("Loading models…");
     api("openrouter-models", {})
       .then((r) => {
-        if (live) setModels(r.models);
+        if (!live) return;
+        const list = Array.isArray(r.models) ? r.models : [];
+        setModels(list);
+        report(
+          list.length
+            ? list.length + " models"
+            : "No models returned. Enter a model ID.",
+        );
       })
       .catch(() => {
-        if (live) fail("Could not load the OpenRouter catalog.");
+        if (live) report("Catalog unavailable. Enter a model ID.");
       });
     return () => {
       live = false;
     };
   }, [retry]);
-  const items =
-    models?.filter(
-      (m) =>
-        m.id === item.model ||
-        [m.name, m.id].join(" ").toLowerCase().includes(q.toLowerCase()),
-    ) || [];
+  const matches = models.filter((m) =>
+    [m.id, m.name, m.provider]
+      .join(" ")
+      .toLowerCase()
+      .includes(value.trim().toLowerCase()),
+  );
+  const commit = (model) => {
+    set({ ...item, model });
+    highlight(-1);
+    toggle(false);
+  };
   return (
     <div className="stack">
       <Line>
-        <b>OpenRouter catalog</b>
-        <p>
-          {error || (models ? models.length + " models" : "Loading models…")}
-        </p>
+        <p role="status">{status}</p>
         <Btn className="ml-auto" onClick={() => refresh(retry + 1)}>
           Refresh models
         </Btn>
       </Line>
-      {models && (
+      <label>
+        Model ID
         <Input
-          type="search"
-          placeholder="Filter by provider or model"
-          value={q}
-          onChange={(e) => search(e.target.value)}
+          role="combobox"
+          aria-expanded={visible}
+          aria-controls="model-suggestions"
+          aria-autocomplete="list"
+          aria-activedescendant={active >= 0 ? "model-" + active : undefined}
+          autoComplete="off"
+          name="model"
+          value={value}
+          required
+          placeholder="Provider, model name or model ID"
+          onFocus={() => toggle(true)}
+          onChange={(e) => {
+            set({ ...item, model: e.target.value });
+            highlight(-1);
+            toggle(true);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Escape" && visible) {
+              e.preventDefault();
+              e.stopPropagation();
+              toggle(false);
+            }
+            if (e.key === "Enter") {
+              e.preventDefault();
+              commit(visible && matches[active] ? matches[active].id : value);
+            }
+            if (["ArrowDown", "ArrowUp"].includes(e.key)) {
+              e.preventDefault();
+              toggle(true);
+              const next = Math.max(
+                0,
+                Math.min(
+                  matches.length - 1,
+                  active + (e.key === "ArrowDown" ? 1 : -1),
+                ),
+              );
+              highlight(next);
+              document
+                .getElementById("model-" + next)
+                ?.scrollIntoView({ block: "nearest" });
+            }
+          }}
         />
+      </label>
+      {visible && (
+        <div id="model-suggestions" role="listbox" className="suggestions">
+          {matches.length ? (
+            matches.map((m, i) => (
+              <button
+                type="button"
+                role="option"
+                tabIndex={-1}
+                id={"model-" + i}
+                key={m.id}
+                aria-selected={active === i}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => commit(m.id)}
+              >
+                <b>{m.name || m.id}</b>
+                <p>{m.id}</p>
+              </button>
+            ))
+          ) : (
+            <p>No suggestions. You can use the ID you typed.</p>
+          )}
+        </div>
       )}
-      <Pick
-        label="Model"
-        required
-        name="model"
-        value={item.model}
-        set={(model) => set({ ...item, model })}
-        list={[
-          ...(item.model && !items.some((m) => m.id === item.model)
-            ? [item.model]
-            : []),
-          ...items.map((m) => [m.id, m.name ? m.name + " · " + m.id : m.id]),
-        ]}
-      />
+      <p>
+        Choose a suggestion or enter any model ID. Saving a draft does not
+        require a connection test.
+      </p>
     </div>
   );
 }
@@ -764,9 +842,12 @@ function Wizard({ item, set, data, api, submit, busy }) {
   const model = item.kind === "model",
     site = item.template === "Website",
     custom = item.template === "Custom";
+  const importing = item.kind === "ingestion";
   const steps = model
     ? ["Backend", "Connection", "Generation", "Test"]
-    : ["Template", "Connection", "Access", "Test"];
+    : importing
+      ? ["Template", "Connection", "Filters", "Access", "Test"]
+      : ["Template", "Connection", "Access", "Test"];
   const [step, next] = useState(0),
     [result, test] = useState(""),
     [checking, wait] = useState(false);
@@ -807,6 +888,7 @@ function Wizard({ item, set, data, api, submit, busy }) {
                       ...item,
                       kind,
                       template: templates[kind][0],
+                      filters: [],
                       url: "",
                       key: "",
                     })
@@ -836,6 +918,7 @@ function Wizard({ item, set, data, api, submit, busy }) {
                       set({
                         ...item,
                         template: t,
+                        filters: [],
                         model: "",
                         key: "",
                         url: model
@@ -860,6 +943,28 @@ function Wizard({ item, set, data, api, submit, busy }) {
             required: true,
             placeholder: model ? "Support model" : "Help center",
           })}
+          {importing && (
+            <label>
+              Web slug
+              <Input
+                name="slug"
+                readOnly={!!item.id}
+                pattern="[a-z0-9]+(-[a-z0-9]+)*"
+                maxLength={80}
+                placeholder="Generated from name"
+                value={
+                  item.slug ??
+                  (item.name || "")
+                    .toLowerCase()
+                    .replace(/[^a-z0-9]+/g, "-")
+                    .replace(/^-|-$/g, "")
+                    .slice(0, 80)
+                }
+                onChange={(e) => set({ ...item, slug: e.target.value })}
+              />
+              <p>Used in the Knowledge link. Fixed after creation.</p>
+            </label>
+          )}
           {input("description", "Description")}
         </>
       )}
@@ -955,7 +1060,8 @@ function Wizard({ item, set, data, api, submit, busy }) {
           )}
         </>
       )}
-      {step === 2 &&
+      {importing && step === 2 && <Filters {...{ item, set, api }} />}
+      {step === steps.length - 2 &&
         (model ? (
           <div className="pair">
             {num("context", "Context excerpts", 1, 32)}
@@ -989,7 +1095,7 @@ function Wizard({ item, set, data, api, submit, busy }) {
             </p>
           </>
         ))}
-      {step === 3 && (
+      {step === steps.length - 1 && (
         <>
           <div className="panel stack">
             <b>
@@ -1043,7 +1149,7 @@ function Wizard({ item, set, data, api, submit, busy }) {
             Back
           </Btn>
         )}
-        {step < 3 ? (
+        {step < steps.length - 1 ? (
           <Button
             className="ml-auto"
             type="button"
@@ -1142,6 +1248,21 @@ export function Apps({ data, open, run, busy, models = false }) {
                         : "Inactive"}
                 </Badge>
               </Line>
+              {i.kind === "ingestion" && (
+                <p>
+                  {data.permissions.includes("knowledge") ? (
+                    <a
+                      className="text-primary underline"
+                      href={"#/knowledge/" + i.slug}
+                    >
+                      Knowledge / {i.slug}
+                    </a>
+                  ) : (
+                    i.slug
+                  )}{" "}
+                  · {i.filters?.length || 0} filters
+                </p>
+              )}
               {i.description && <p>{i.description}</p>}
               {i.url && <p>{i.url}</p>}
               {i.template === "Website" && (

@@ -100,13 +100,17 @@ try {
     .getByRole("button", { name: "Import Markdown" })
     .click();
   await page.getByText(title, { exact: true }).waitFor();
+  await page.getByLabel("Select " + title, { exact: true }).check();
+  await click("Delete");
   await page
-    .getByText(title, { exact: true })
-    .locator("../../..")
-    .getByRole("button", { name: "Delete document" })
+    .getByRole("dialog")
+    .getByRole("button", { name: "Delete", exact: true })
     .click();
-  await click("Remove");
-  await page.getByText(title, { exact: true }).waitFor({ state: "hidden" });
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  await page
+    .locator(".files")
+    .getByText(title, { exact: true })
+    .waitFor({ state: "hidden" });
   for (const p of ["Members", "Apps", "Overview"]) await click(p);
   await page.setViewportSize({ width: 390, height: 844 });
   await snap("mobile");

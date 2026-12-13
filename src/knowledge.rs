@@ -135,6 +135,24 @@ impl Batch {
             filters,
             removed: 0,
         };
+        if import && config["template"] == "Website" {
+            let include = apps::patterns(field(config, "include"))?;
+            let exclude = apps::patterns(field(config, "exclude"))?;
+            if !include.is_empty() || !exclude.is_empty() {
+                let prior:Vec<(String,String)>=sqlx::query_as("select page_key,metadata->>'url' from desk_docs where org=$1 and source=$2 and provenance='[]' and metadata->>'url' is not null").bind(org).bind(name).fetch_all(&mut *batch.tx).await?;
+                for (key, url) in prior {
+                    let parsed = reqwest::Url::parse(&url).ok();
+                    let matches = |r: &regex::Regex| {
+                        r.is_match(&url) || parsed.as_ref().is_some_and(|u| r.is_match(u.path()))
+                    };
+                    if exclude.iter().any(matches)
+                        || (!include.is_empty() && !include.iter().any(matches))
+                    {
+                        batch.remove(&key).await?
+                    }
+                }
+            }
+        }
         if import && previous != rules {
             let prior: Vec<V> = sqlx::query_scalar(
                 "select to_jsonb(d)-'search' from desk_docs d where org=$1 and source=$2 and provenance='[]'",
@@ -247,7 +265,31 @@ pub async fn write(org: &str, v: &V, editor: bool) -> Result<V> {
     if !config.is_null() && (config["active"] != true || config["template"] == "Website") {
         return Err(Error(422, "Choose an active upload app"));
     }
-    let indexed = batch.ingest(v.clone(), &digest(field(v, "title"))).await?;
+    let target = field(v, "folder");
+    let mut key = digest(field(v, "title"));
+    if !target.is_empty() {
+        if !editor || name != "Markdown" {
+            return Err(DENY);
+        }
+        let groups = folders::all(org, &mut batch.tx).await?;
+        if !groups
+            .iter()
+            .any(|g| g["slug"] == target && g["managed"] == false)
+        {
+            return Err(DENY);
+        }
+        key=sqlx::query_scalar("select page_key from desk_docs where org=$1 and folder=$2 and title=$3 and source='Markdown' and provenance='[]' order by id limit 1").bind(org).bind(target).bind(field(v,"title")).fetch_optional(&mut *batch.tx).await?.unwrap_or_else(id);
+    }
+    let indexed = batch.ingest(v.clone(), &key).await?;
+    if indexed && !target.is_empty() {
+        sqlx::query("update desk_docs set folder=$4 where org=$1 and source=$2 and page_key=$3")
+            .bind(org)
+            .bind(name)
+            .bind(key)
+            .bind(target)
+            .execute(&mut *batch.tx)
+            .await?;
+    }
     let removed = batch.removed;
     batch.tx.commit().await?;
     Ok(json!({"ok":true,"indexed":indexed,"removed":removed}))

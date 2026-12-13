@@ -94,6 +94,7 @@ try {
   await snap("setup");
   await click("Continue");
   await click("Continue");
+  await click("Continue");
   await click("Test connection");
   await dialog.getByText(/Read 1 page/).waitFor();
   await click("Activate app");

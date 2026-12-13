@@ -59,7 +59,7 @@ pub async fn generate(org: &str, q: &str, docs: &[V]) -> Result<String> {
         .map(str::to_owned)
         .ok_or(UPSTREAM)
 }
-fn patterns(s: &str) -> Result<Vec<regex::Regex>> {
+pub fn patterns(s: &str) -> Result<Vec<regex::Regex>> {
     s.lines()
         .map(str::trim)
         .filter(|s| !s.is_empty())

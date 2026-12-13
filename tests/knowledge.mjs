@@ -77,6 +77,29 @@ try {
     original.body,
     "## Summary\nOriginal policy" + stamp + " [email]",
   );
+  await api("documents", {
+    source: "Markdown",
+    folder: leaf,
+    body: "Manual",
+    title: "Manual " + stamp,
+    scope: "internal",
+  });
+  await api(
+    "documents",
+    {
+      source: "Markdown",
+      folder: slug,
+      body: "Manual",
+      title: "Prohibited " + stamp,
+      scope: "internal",
+    },
+    403,
+  );
+  assert(
+    (await api("state")).docs.some(
+      (d) => d.folder === leaf && d.title === "Manual " + stamp,
+    ),
+  );
   const transfer = {
     operation: "transfer",
     pages: [original.id],
@@ -86,7 +109,9 @@ try {
   await folder({ ...transfer, target: slug, snapshot: true }, 422);
   await folder({ ...transfer, target: "website", snapshot: true }, 422);
   await folder({ ...transfer, snapshot: true });
-  const copy = (await api("state")).docs.find((d) => d.folder === leaf);
+  const copy = (await api("state")).docs.find(
+    (d) => d.folder === leaf && d.source === name,
+  );
   assert.equal(copy.body, original.body);
   assert.equal(copy.provenance[0].id, original.id);
   await folder({ operation: "transfer", pages: [copy.id], target: slug }, 422);

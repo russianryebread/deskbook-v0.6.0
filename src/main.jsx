@@ -1,3 +1,4 @@
+import { Knowledge } from "./knowledge";
 import { Editor, Members, Apps, History, Tree, describe } from "./settings";
 import React, { useState, useEffect } from "react";
 import { createRoot } from "react-dom/client";
@@ -216,7 +217,8 @@ function Rules({ data, remove, open }) {
     </>
   );
 }
-function DocumentForm({ item = {} }) {
+function DocumentForm({ item = {}, data }) {
+  const [source, sourceChange] = useState("Markdown");
   const [scope, set] = useState(item.scope || "internal"),
     [body, write] = useState(item.body || ""),
     [title, name] = useState(item.title || "");
@@ -236,7 +238,44 @@ function DocumentForm({ item = {} }) {
           }}
         />
       )}
-      <input type="hidden" name="source" value={item.source || "Markdown"} />
+      {item.id ? (
+        <input type="hidden" name="source" value={item.source} />
+      ) : (
+        <Field
+          label="Import app"
+          name="source"
+          value={source}
+          onChange={(e) => sourceChange(e.target.value)}
+          list={[
+            "Markdown",
+            ...data.knowledgeGroups
+              .filter((g) => g.active && g.template !== "Website")
+              .map((g) => g.name),
+          ]}
+        />
+      )}
+      {!item.id && source === "Markdown" && (
+        <label>
+          Destination
+          <select
+            name="folder"
+            defaultValue={
+              data.knowledgeGroups.find(
+                (g) => !g.managed && g.slug === location.hash.split("/")[2],
+              )?.slug || ""
+            }
+          >
+            <option value="">Markdown</option>
+            {data.knowledgeGroups
+              .filter((g) => !g.managed && g.source !== "Markdown")
+              .map((g) => (
+                <option key={g.slug} value={g.slug}>
+                  {g.name} · /{g.slug}
+                </option>
+              ))}
+          </select>
+        </label>
+      )}
       <Field
         label="Document title"
         name="title"
@@ -458,10 +497,17 @@ function Inspect({ e }) {
           <p>
             {s.source} · {s.scope} · Rank {s.score.toFixed(3)}
           </p>
+          {s.group && (
+            <p>
+              Group · {s.group.name}{" "}
+              {[s.group.category, ...s.group.tags].filter(Boolean).join(" · ")}
+            </p>
+          )}
           <Status value={s.reason} />
           {s.rules.map((r, j) => (
             <div key={j} className="mt-2">
               {r.name}
+              {r.origin && " · Original group: " + r.origin}
               <Flow r={r} />
               {r.path?.map((x, n) => (
                 <div className="tree" key={n}>
@@ -481,6 +527,11 @@ function Inspect({ e }) {
           <summary>
             Context {i + 1} · {c.title}
           </summary>
+          {c.origin && (
+            <p>
+              Snapshot from {c.source} · {c.origin}
+            </p>
+          )}
           <p>{c.text}</p>
         </details>
       ))}
@@ -613,6 +664,8 @@ function App() {
     [menu, toggle] = useState(false),
     [notice, notify] = useState("");
   const go = (p, s = "") => {
+    if (p !== "Knowledge" && location.hash.startsWith("#/knowledge/"))
+      history.replaceState(null, "", location.pathname);
     setPage(p);
     search("");
     limit(s);
@@ -650,11 +703,21 @@ function App() {
         start(result.thread);
         write("");
       }
+      if (path === "documents" && result.indexed === false)
+        notify("Page excluded by import filters");
+      if (path === "documents" && result.indexed === true) {
+        const group = data.knowledgeGroups.find(
+          (x) => x.source === body.source,
+        );
+        if (body.folder || group)
+          location.hash = "#/knowledge/" + (body.folder || group.slug);
+      }
       if (path === "sync")
         notify(
           result.count +
             (result.count === 1 ? " page" : " pages") +
             " indexed" +
+            (result.removed ? " · " + result.removed + " removed" : "") +
             (result.errors?.length ? " · See history for errors" : ""),
         );
       if (path === "tokens") open("Access token", "copy", result);
@@ -663,11 +726,14 @@ function App() {
       set(d);
       if (!page)
         go(
-          d.permissions.some((p) => ["reports", "traces"].includes(p))
-            ? "Overview"
-            : d.permissions.includes("chat")
-              ? "Chat"
-              : "Apps",
+          location.hash.startsWith("#/knowledge/") &&
+            d.permissions.includes("knowledge")
+            ? "Knowledge"
+            : d.permissions.some((p) => ["reports", "traces"].includes(p))
+              ? "Overview"
+              : d.permissions.includes("chat")
+                ? "Chat"
+                : "Apps",
         );
     } catch (e) {
       fail(e.message);
@@ -678,9 +744,20 @@ function App() {
   useEffect(() => {
     if (sessionStorage.token) run();
   }, []);
+  useEffect(() => {
+    const change = () => {
+      if (
+        location.hash.startsWith("#/knowledge/") &&
+        data?.permissions.includes("knowledge")
+      )
+        go("Knowledge");
+    };
+    window.addEventListener("hashchange", change);
+    return () => window.removeEventListener("hashchange", change);
+  }, [data]);
   if (!data)
     return <Gate busy={busy} login={(v) => run("login", v)} error={error} />;
-  const { events, docs, role, email } = data;
+  const { events, role, email } = data;
   const can = (k) => data.permissions.includes(k),
     audit = can("traces");
   const visible = Object.keys(nav).filter((p) =>
@@ -824,51 +901,11 @@ function App() {
           {page === "Governance" && (
             <Rules data={data} remove={remove} open={open} />
           )}
-          {page === "Knowledge" && (
-            <>
-              <Input
-                type="search"
-                placeholder="Search documents"
-                value={filter}
-                onChange={(e) => search(e.target.value)}
-              />
-              <div className="panel">
-                {docs
-                  .filter((d) => match(d.title + " " + d.body))
-                  .map((d) => (
-                    <div className="line border-b last:border-0" key={d.id}>
-                      <button
-                        className="row grow"
-                        onClick={() => open("Edit document", "documents", d)}
-                      >
-                        {d.source === "Website" ? (
-                          <IconWorld />
-                        ) : (
-                          <IconMarkdown />
-                        )}
-                        <div className="grow">
-                          <b>{d.title}</b>
-                          <p>{d.source}</p>
-                        </div>
-                        <Badge variant="secondary">{d.scope}</Badge>
-                      </button>
-                      <Button
-                        variant="ghost"
-                        aria-label="Delete document"
-                        onClick={() => remove("document", d)}
-                      >
-                        <IconTrash />
-                      </Button>
-                    </div>
-                  ))}
-                {!docs.length && (
-                  <p>
-                    Import your first Markdown document or connect a website in
-                    Apps.
-                  </p>
-                )}
-              </div>
-            </>
+          {page === "Knowledge" && can("knowledge") && (
+            <Knowledge
+              {...{ api, data, open }}
+              reload={async () => set(await api("state"))}
+            />
           )}
           {page === "Members" && <Members data={data} open={open} />}
           {page === "Traces" && (
@@ -1000,7 +1037,9 @@ function App() {
                   run(settings, { ...form(e), id: modal.item?.id });
                 }}
               >
-                {settings === "documents" && <DocumentForm item={modal.item} />}
+                {settings === "documents" && (
+                  <DocumentForm item={modal.item} data={data} />
+                )}
                 {settings === "copy" && (
                   <>
                     <p>Copy this bearer token now. It expires in 8 hours.</p>
