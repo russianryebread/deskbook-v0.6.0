@@ -13,7 +13,10 @@ use std::{env, sync::OnceLock};
 mod apps;
 mod directory;
 mod engine;
+mod filters;
+mod folders;
 mod install;
+mod knowledge;
 mod policy;
 static DB: OnceLock<PgPool> = OnceLock::new();
 fn db() -> &'static PgPool {
@@ -148,6 +151,7 @@ async fn state(h: HeaderMap) -> Result<Json<V>> {
     if a.can("knowledge") || a.can("governance") {
         let docs:Vec<V>=sqlx::query_scalar("select (to_jsonb(d)-'org'-'search') - (case when $2 then '' else 'body' end) from desk_docs d where org=$1 order by id desc").bind(&a.org).bind(a.can("knowledge")).fetch_all(db()).await?;
         data["docs"] = json!(docs);
+        data["knowledgeGroups"] = json!(knowledge::groups(&a.org).await?);
     }
     if a.can("governance") || a.can("apps") {
         data["rules"] = json!(engine::rules(&a.org).await?)
@@ -165,38 +169,6 @@ async fn state(h: HeaderMap) -> Result<Json<V>> {
         data["available"]=json!(install::configs(&a.org).await?.iter().filter(|c|install::allowed(c,&a.role)||a.can("governance")).map(|c|json!({"eligible":install::allowed(c,&a.role),"name":c["name"],"kind":c["kind"],"template":c["template"],"active":c["active"]})).collect::<Vec<_>>())
     }
     Ok(Json(data))
-}
-async fn save_doc(org: &str, v: &V) -> Result<()> {
-    let (source, title, body, scope, owner) = (
-        field(v, "source"),
-        field(v, "title"),
-        field(v, "body"),
-        field(v, "scope"),
-        field(v, "owner"),
-    );
-    if source.is_empty()
-        || title.is_empty()
-        || body.is_empty()
-        || title.len() > 500
-        || source.len() > 100
-        || !matches!(scope, "internal" | "public" | "customer")
-        || (scope == "customer" && owner.is_empty())
-    {
-        return Err(BAD);
-    }
-    let meta = if v["metadata"].is_null() {
-        json!({})
-    } else {
-        v["metadata"].clone()
-    };
-    if !meta
-        .as_object()
-        .is_some_and(|m| m.values().all(V::is_string))
-    {
-        return Err(Error(422, "Metadata must contain text key/value pairs"));
-    }
-    sqlx::query("insert into desk_docs(org,source,title,body,scope,owner,metadata) values($1,$2,$3,$4,$5,$6,$7) on conflict(org,source,title) do update set body=excluded.body,scope=excluded.scope,owner=excluded.owner,metadata=excluded.metadata").bind(org).bind(source).bind(title).bind(body).bind(scope).bind(owner.to_lowercase()).bind(meta).execute(db()).await?;
-    Ok(())
 }
 async fn change(
     h: HeaderMap,
@@ -239,6 +211,9 @@ async fn change(
             }
             return Ok(Json(json!({"token":a.token(app).await?})));
         }
+        "organize" if a.can("knowledge") => return Ok(Json(folders::organize(&a.org, &v).await?)),
+        "knowledge-group" if a.can("knowledge") => knowledge::update(&a.org, &v).await?,
+        "filter-preview" if a.can("apps") => return Ok(Json(filters::preview(&v)?)),
         "documents" => {
             let mut doc = v;
             if !a.can("knowledge") {
@@ -254,23 +229,20 @@ async fn change(
                     .ok_or(DENY)?;
                 doc["source"] = json!(a.app);
                 doc["scope"] = json!("internal");
-                save_doc(&a.org, &doc).await?;
+                let result = knowledge::write(&a.org, &doc, false).await?;
                 install::log(
                     &a.org,
                     item["id"].as_i64().unwrap(),
-                    json!({"action":"Indexed","message":doc["title"]}),
+                    json!({"action":if result["indexed"]==true{"Indexed"}else{"Filtered"},"message":a.email}),
                 )
                 .await?;
+                return Ok(Json(result));
             } else {
-                save_doc(&a.org, &doc).await?
+                return Ok(Json(knowledge::write(&a.org, &doc, true).await?));
             }
         }
         "remove-document" if a.can("knowledge") => {
-            sqlx::query("delete from desk_docs where org=$1 and id=$2")
-                .bind(a.org)
-                .bind(key)
-                .execute(db())
-                .await?;
+            folders::organize(&a.org, &json!({"operation":"delete","pages":[key]})).await?;
         }
         "simulate" if a.can("governance") => return Ok(Json(engine::simulate(&a.org, &v).await?)),
         "rules" | "remove-rule" | "rollback" if a.can("governance") => {
@@ -336,6 +308,7 @@ async fn main() {
         .execute(db())
         .await
         .unwrap();
+    knowledge::migrate().await.unwrap();
     match env::args().nth(1).as_deref() {
         Some("seed") => return engine::seed().await.unwrap(),
         Some("create") => {

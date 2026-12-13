@@ -40,3 +40,19 @@ CREATE INDEX IF NOT EXISTS desk_run_history ON desk_runs(org,installation,id DES
 -- Preserve existing conversations and isolate future accounts that reuse a removed address.
 ALTER TABLE desk_members ADD COLUMN IF NOT EXISTS history_start timestamptz NOT NULL DEFAULT '-infinity';
 ALTER TABLE desk_members ALTER COLUMN history_start SET DEFAULT now();
+
+CREATE TABLE IF NOT EXISTS desk_knowledge_groups(
+ org text NOT NULL, name text NOT NULL, slug text NOT NULL,
+ tags text[] NOT NULL DEFAULT '{}', category text NOT NULL DEFAULT '',
+ applied_filters jsonb NOT NULL DEFAULT '[]',
+ PRIMARY KEY(org,name), UNIQUE(org,slug));
+ALTER TABLE desk_docs ADD COLUMN IF NOT EXISTS page_key text;
+UPDATE desk_docs SET page_key=encode(sha256(convert_to(title,'UTF8')),'hex') WHERE page_key IS NULL;
+ALTER TABLE desk_docs ALTER COLUMN page_key SET NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS desk_page_identity ON desk_docs(org,source,page_key);
+ALTER TABLE desk_docs DROP CONSTRAINT IF EXISTS desk_docs_org_source_title_key;
+ALTER TABLE desk_knowledge_groups ADD COLUMN IF NOT EXISTS parent text;
+ALTER TABLE desk_knowledge_groups ADD COLUMN IF NOT EXISTS label text;
+ALTER TABLE desk_docs ADD COLUMN IF NOT EXISTS folder text;
+ALTER TABLE desk_docs ADD COLUMN IF NOT EXISTS provenance jsonb NOT NULL DEFAULT '[]';
+CREATE INDEX IF NOT EXISTS desk_folder_pages ON desk_docs(org,folder);

@@ -1,6 +1,6 @@
 use super::*;
 use reqwest::Client;
-use scraper::{Html, Selector};
+
 const UPSTREAM: Error = Error(502, "Check the connection settings and provider response");
 fn config(org: &str, key: &str) -> Option<String> {
     if !org
@@ -59,24 +59,6 @@ pub async fn generate(org: &str, q: &str, docs: &[V]) -> Result<String> {
         .map(str::to_owned)
         .ok_or(UPSTREAM)
 }
-fn parse(raw: &str) -> (String, String, Vec<String>) {
-    let doc = Html::parse_document(raw);
-    let select = |s: &str| Selector::parse(s).unwrap();
-    let text = |s: &str| {
-        doc.select(&select(s))
-            .flat_map(|el| el.text())
-            .flat_map(str::split_whitespace)
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    (
-        text("title"),
-        text("h1,h2,h3,p,li,td,pre"),
-        doc.select(&select("a[href]"))
-            .filter_map(|el| el.attr("href").map(String::from))
-            .collect(),
-    )
-}
 fn patterns(s: &str) -> Result<Vec<regex::Regex>> {
     s.lines()
         .map(str::trim)
@@ -87,7 +69,12 @@ fn patterns(s: &str) -> Result<Vec<regex::Regex>> {
         })
         .collect()
 }
-async fn page(c: &Client, url: &reqwest::Url, key: &str) -> Result<(String, String, Vec<String>)> {
+async fn page(
+    c: &Client,
+    url: &reqwest::Url,
+    key: &str,
+    filters: &filters::Filters,
+) -> Result<(String, String, Vec<String>)> {
     let mut req = c.get(url.clone());
     if !key.is_empty() {
         req = req.bearer_auth(key)
@@ -103,7 +90,7 @@ async fn page(c: &Client, url: &reqwest::Url, key: &str) -> Result<(String, Stri
         }
         raw.extend_from_slice(&chunk);
     }
-    Ok(parse(&String::from_utf8_lossy(&raw)))
+    Ok(filters.html(&String::from_utf8_lossy(&raw)))
 }
 pub async fn crawl(config: &V, key: &str) -> Result<(Vec<(String, String, String)>, Vec<String>)> {
     let root = reqwest::Url::parse(field(config, "url")).map_err(|_| BAD)?;
@@ -116,6 +103,7 @@ async fn walk(
     root: reqwest::Url,
     client: Client,
 ) -> Result<(Vec<(String, String, String)>, Vec<String>)> {
+    let filters = filters::Filters::new(&c["filters"])?;
     let includes = patterns(field(c, "include"))?;
     let excludes = patterns(field(c, "exclude"))?;
     let allowed = |url: &reqwest::Url| {
@@ -142,7 +130,7 @@ async fn walk(
         {
             continue;
         }
-        let (title, body, links) = match page(&client, &url, key).await {
+        let (title, body, links) = match page(&client, &url, key, &filters).await {
             Ok(p) => p,
             Err(e) => {
                 errors.push(format!("{} · {}", url, e.1));
@@ -155,10 +143,18 @@ async fn walk(
                 errors.push("64 MB crawl budget reached".into());
                 break;
             }
-            if body.is_empty() || title.len() + url.as_str().len() > 490 {
+            if title.len() > 500 || url.as_str().len() > 2000 {
                 errors.push(format!("{url} · Empty content or oversized title"))
             } else {
-                docs.push((format!("{title} · {url}"), body, url.to_string()))
+                docs.push((
+                    if title.is_empty() {
+                        url.path().to_owned()
+                    } else {
+                        title
+                    },
+                    body,
+                    url.to_string(),
+                ))
             }
         }
         if depth >= c["depth"].as_u64().unwrap_or(3) {
@@ -228,7 +224,9 @@ _=>return Ok(Json(json!({"jsonrpc":"2.0","id":v["id"],"error":{"code":-32601,"me
 }
 #[test]
 fn website_content() {
-    let (title, body, links) = parse("<title>Example</title><p>About</p><a href='/next'>Next</a>");
+    let (title, body, links) = filters::Filters::new(&V::Null)
+        .unwrap()
+        .html("<title>Example</title><p>About</p><a href='/next'>Next</a>");
     assert_eq!((title.as_str(), body.as_str()), ("Example", "About"));
     assert_eq!(links, vec!["/next"]);
 }

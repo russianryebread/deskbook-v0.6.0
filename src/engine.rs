@@ -108,15 +108,20 @@ async fn evaluate(a: &Actor, v: &V, preview: bool) -> Result<V> {
         rules.retain(|x| x["id"] != id);
         rules.insert(0, r);
     }
-    let rows=sqlx::query("with terms as (select to_tsquery('english',string_agg(quote_literal(word),' | ')) t from unnest(tsvector_to_array(to_tsvector('english',$2))) word) select id,title,source,scope,owner,metadata,body,ts_rank(search,t) score from desk_docs,terms where org=$1 and search @@ t
+    let rows=sqlx::query("with terms as (select to_tsquery('english',string_agg(quote_literal(word),' | ')) t from unnest(tsvector_to_array(to_tsvector('english',$2))) word) select id,title,source,scope,owner,metadata,folder,provenance,body,ts_rank(search,t) score from desk_docs,terms where org=$1 and search @@ t
  and not exists (select 1 from unnest($3::text[]) ref where not ref=any(regexp_split_to_array(lower(title || ' ' || body),'[^a-z0-9-]+')))
  order by score desc,id limit 100").bind(&a.org).bind(q).bind(identifiers(q)).fetch_all(db()).await?;
+    let groups = knowledge::groups(&a.org).await?;
     let mut steps = vec![];
     let mut context = vec![];
     for row in rows {
         let source: &str = row.get("source");
         let scope: &str = row.get("scope");
-        let doc = json!({"id":row.get::<i64,_>("id"),"source":source,"scope":scope,"owner":row.get::<&str,_>("owner"),"metadata":row.get::<V,_>("metadata")});
+        let group = groups
+            .iter()
+            .find(|g| g["slug"] == row.get::<&str, _>("folder"));
+        let provenance: V = row.get("provenance");
+        let doc = json!({"group":group,"id":row.get::<i64,_>("id"),"source":source,"scope":scope,"owner":row.get::<&str,_>("owner"),"metadata":row.get::<V,_>("metadata")});
         let ingestion = configs
             .iter()
             .find(|c| c["name"] == source && c["kind"] == "ingestion");
@@ -127,14 +132,38 @@ async fn evaluate(a: &Actor, v: &V, preview: bool) -> Result<V> {
             .collect::<Vec<_>>();
         let (mut reason, matched) =
             policy::decide(&policy::Input { a, q, doc: &doc }, &rules, &limits);
+        // Each copy must still satisfy every original policy path as well as
+        // its current destination. Original content never needs to be reread.
+        let mut matched = matched;
+        for origin in provenance.as_array().into_iter().flatten() {
+            let mut checks = vec![origin.clone()];
+            if let Some(now) = groups.iter().find(|g| g["slug"] == origin["group"]["slug"])
+                && now != &origin["group"]
+            {
+                let mut live = origin.clone();
+                live["group"] = now.clone();
+                checks.push(live);
+            }
+            for check in checks {
+                let (verdict, hits) =
+                    policy::decide(&policy::Input { a, q, doc: &check }, &rules, &limits);
+                matched.extend(hits.into_iter().map(|mut hit| {
+                    hit["origin"] = check["group"]["name"].clone();
+                    hit
+                }));
+                if verdict != "Allowed" {
+                    reason = "Snapshot source restricted"
+                }
+            }
+        }
         if reason == "Allowed" {
             if context.len() >= limit {
                 reason = "Context limit"
             } else {
-                context.push(json!({"source":source,"title":row.get::<&str,_>("title"),"text":excerpt(row.get("body"),q)}))
+                context.push(json!({"source":source,"group":group.map(|g|&g["name"]),"origin":provenance.get(0).map(|v|&v["title"]),"title":row.get::<&str,_>("title"),"text":excerpt(row.get("body"),q)}))
             }
         }
-        steps.push(json!({"document":row.get::<i64,_>("id"),"title":row.get::<&str,_>("title"),"scope":scope,"source":source,"reason":reason,"rules":matched,"score":row.get::<f32,_>("score")}));
+        steps.push(json!({"group":group,"document":row.get::<i64,_>("id"),"title":row.get::<&str,_>("title"),"scope":scope,"source":source,"reason":reason,"rules":matched,"score":row.get::<f32,_>("score")}));
     }
     if preview {
         return Ok(
@@ -241,7 +270,7 @@ pub async fn seed() -> Result<()> {
             "internal",
         ),
     ] {
-        save_doc("demo",&json!({"source":source,"title":title,"scope":scope,"owner":"buyer@example.com","body":body})).await?;
+        knowledge::write("demo",&json!({"source":source,"title":title,"scope":scope,"owner":"buyer@example.com","body":body}),true).await?;
     }
     for (name, source, role) in [
         ("Staff handbook", "Markdown", "employee"),

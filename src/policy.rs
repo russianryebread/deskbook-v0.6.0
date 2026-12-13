@@ -33,6 +33,9 @@ fn validate_expr(x: &V, depth: u8) -> Result<()> {
                 | "metadata"
                 | "app"
                 | "query"
+                | "knowledge"
+                | "tag"
+                | "category"
                 | "scope"
         ) && !field(x, "value").is_empty()
             && (x["field"] != "metadata" || !field(x, "key").is_empty()) => {}
@@ -70,6 +73,16 @@ fn test(x: &V, i: &Input) -> bool {
         "OR" => terms().any(|t| test(t, i)),
         "NOT" => !test(&x["terms"][0], i),
         _ => match field(x, "field") {
+            "knowledge" => {
+                field(&i.doc["group"], "slug") == value
+                    || directory::strings(&i.doc["group"]["ancestors"])
+                        .iter()
+                        .any(|p| p == value)
+            }
+            "tag" => directory::strings(&i.doc["group"]["tags"])
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(value)),
+            "category" => field(&i.doc["group"], "category").eq_ignore_ascii_case(value),
             "member" => i.a.email == value,
             "role" => i.a.role == value,
             "group" => i.a.access.groups.iter().any(|g| g == value),

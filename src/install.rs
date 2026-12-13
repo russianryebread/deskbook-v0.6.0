@@ -200,8 +200,13 @@ fn clean(v: &V) -> Result<V> {
         "topP",
         "context",
         "description",
+        "filters",
+        "slug",
     ] {
         c[k] = v[k].clone()
+    }
+    if field(v, "kind") == "ingestion" {
+        filters::Filters::new(&v["filters"])?;
     }
     let name = field(v, "name");
     if name.is_empty()
@@ -346,7 +351,7 @@ pub async fn manage(a: &Actor, action: &str, v: &V) -> Result<V> {
             (key, action, tx)
         }
         "test-install" | "install" => {
-            let c = clean(v)?;
+            let mut c = clean(v)?;
             let mut secret = field(v, "key").to_owned();
             if let Some((prior, k)) = &old {
                 if ["name", "template", "kind"]
@@ -378,6 +383,11 @@ pub async fn manage(a: &Actor, action: &str, v: &V) -> Result<V> {
             }
             let mut tx = db().begin().await?;
             let encrypted = seal(org, &secret)?;
+            if c["kind"] == "ingestion" {
+                let slug =
+                    knowledge::ensure(&mut tx, org, field(&c, "name"), field(&c, "slug")).await?;
+                c["slug"] = json!(slug);
+            }
             let name = field(&c, "name");
             let kind = field(&c, "kind");
             let hours = if active && c["template"] == "Website" {
@@ -414,22 +424,24 @@ pub async fn sync(org: &str, key: i64, scheduled: bool) -> Result<V> {
     let job = async {
         let (docs, errors) = apps::crawl(&c, &open(org, &k)?).await?;
         let mut count = 0;
+        let mut batch = knowledge::Batch::start(org, field(&c, "name"), &c, true).await?;
         for (title, body, url) in docs {
-            if !sqlx::query_scalar::<_, bool>(
-                "select active from desk_installations where org=$1 and id=$2",
-            )
-            .bind(org)
-            .bind(key)
-            .fetch_one(db())
-            .await?
-            {
-                return Err(Error(409, "Paused during sync"));
-            }
-            save_doc(org,&json!({"source":c["name"],"title":title,"body":body,"scope":"internal","metadata":{"url":url}})).await?;
-            count += 1
+            if batch.ingest(json!({"source":c["name"],"title":title,"body":body,"scope":"internal","metadata":{"url":url}}),&digest(&url)).await?{count+=1}
         }
+        let removed = batch.removed;
+        if !sqlx::query_scalar::<_, bool>(
+            "select active from desk_installations where org=$1 and id=$2 for update",
+        )
+        .bind(org)
+        .bind(key)
+        .fetch_one(&mut *batch.tx)
+        .await?
+        {
+            return Err(Error(409, "Paused during sync"));
+        }
+        batch.tx.commit().await?;
         Ok(
-            json!({"action":if scheduled{"Scheduled sync"}else{"Website sync"},"count":count,"errors":errors,"message":format!("{count} pages indexed")}),
+            json!({"action":if scheduled{"Scheduled sync"}else{"Website sync"},"count":count,"removed":removed,"errors":errors,"message":format!("{count} pages indexed · {removed} removed")}),
         )
     };
     let result = tokio::time::timeout(std::time::Duration::from_secs(1800), job)
@@ -476,6 +488,33 @@ pub async fn scheduler() {
     }
 }
 
+pub async fn catalog() -> Result<V> {
+    let url = Url::parse("https://openrouter.ai/api/v1/models").unwrap();
+    let payload: V = connection(&url)
+        .await?
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| FAIL)?
+        .error_for_status()
+        .map_err(|_| FAIL)?
+        .json()
+        .await
+        .map_err(|_| FAIL)?;
+    let mut models = payload["data"]
+        .as_array()
+        .ok_or(FAIL)?
+        .iter()
+        .filter(|m| !field(m, "id").is_empty())
+        .map(|m| json!({"id":m["id"],"name":m["name"]}))
+        .collect::<Vec<_>>();
+    models.sort_by_cached_key(|m| field(m, "id").to_lowercase());
+    if models.is_empty() {
+        return Err(FAIL);
+    }
+    Ok(json!({"models":models}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,7 +547,7 @@ mod tests {
         sqlx::raw_sql(
             "create temp table desk_installations (like public.desk_installations including all);
         create temp table desk_runs (like public.desk_runs including all);
-        create temp table desk_docs (like public.desk_docs including all);",
+        create temp table desk_docs (like public.desk_docs including all); create temp table desk_knowledge_groups (like public.desk_knowledge_groups including all);",
         )
         .execute(db())
         .await
@@ -539,31 +578,4 @@ mod tests {
         assert_eq!(org, "first");
         task.abort();
     }
-}
-
-pub async fn catalog() -> Result<V> {
-    let url = Url::parse("https://openrouter.ai/api/v1/models").unwrap();
-    let payload: V = connection(&url)
-        .await?
-        .get(url)
-        .send()
-        .await
-        .map_err(|_| FAIL)?
-        .error_for_status()
-        .map_err(|_| FAIL)?
-        .json()
-        .await
-        .map_err(|_| FAIL)?;
-    let mut models = payload["data"]
-        .as_array()
-        .ok_or(FAIL)?
-        .iter()
-        .filter(|m| !field(m, "id").is_empty())
-        .map(|m| json!({"id":m["id"],"name":m["name"]}))
-        .collect::<Vec<_>>();
-    models.sort_by_cached_key(|m| field(m, "id").to_lowercase());
-    if models.is_empty() {
-        return Err(FAIL);
-    }
-    Ok(json!({"models":models}))
 }
