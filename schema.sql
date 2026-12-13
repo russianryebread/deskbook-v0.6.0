@@ -17,3 +17,23 @@ CREATE TABLE IF NOT EXISTS desk_events(
  id bigserial PRIMARY KEY, org text NOT NULL, actor text NOT NULL,
  created timestamptz DEFAULT now(), detail jsonb NOT NULL);
 CREATE INDEX IF NOT EXISTS desk_timeline ON desk_events(org,id DESC);
+
+ALTER TABLE desk_members ADD COLUMN IF NOT EXISTS profile jsonb NOT NULL DEFAULT '{}';
+ALTER TABLE desk_members ADD COLUMN IF NOT EXISTS suspended boolean NOT NULL DEFAULT false;
+ALTER TABLE desk_docs ADD COLUMN IF NOT EXISTS metadata jsonb NOT NULL DEFAULT '{}';
+CREATE TABLE IF NOT EXISTS desk_directory(
+ org text, kind text, name text, settings jsonb NOT NULL, PRIMARY KEY(org,kind,name));
+CREATE TABLE IF NOT EXISTS desk_versions(
+ id bigserial PRIMARY KEY, org text NOT NULL, actor text NOT NULL, created timestamptz DEFAULT now(),
+ action text NOT NULL, snapshot jsonb NOT NULL);
+CREATE INDEX IF NOT EXISTS desk_policy_history ON desk_versions(org,id DESC);
+CREATE TABLE IF NOT EXISTS desk_installations(
+ id bigserial PRIMARY KEY, org text NOT NULL, name text NOT NULL, kind text NOT NULL,
+ config jsonb NOT NULL, credential text NOT NULL DEFAULT '', active boolean NOT NULL DEFAULT false,
+ is_default boolean NOT NULL DEFAULT false, next_run timestamptz, lease timestamptz,
+ UNIQUE(org,name));
+CREATE UNIQUE INDEX IF NOT EXISTS desk_default_model ON desk_installations(org) WHERE is_default;
+CREATE TABLE IF NOT EXISTS desk_runs(
+ id bigserial PRIMARY KEY, org text NOT NULL, installation bigint NOT NULL,
+ created timestamptz DEFAULT now(), detail jsonb NOT NULL);
+CREATE INDEX IF NOT EXISTS desk_run_history ON desk_runs(org,installation,id DESC);

@@ -729,10 +729,13 @@ dependencies = [
 name = "deskbook"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "bcrypt",
  "dotenvy",
  "hex",
+ "ipnet",
  "laravel-rust",
+ "regex",
  "reqwest",
  "scraper",
  "serde",

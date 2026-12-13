@@ -11,7 +11,10 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use std::{env, sync::OnceLock};
 mod apps;
+mod directory;
 mod engine;
+mod install;
+mod policy;
 static DB: OnceLock<PgPool> = OnceLock::new();
 fn db() -> &'static PgPool {
     DB.get().unwrap()
@@ -52,6 +55,7 @@ struct Actor {
     email: String,
     role: String,
     app: String,
+    access: directory::Access,
 }
 impl Actor {
     fn admin(&self) -> bool {
@@ -76,24 +80,33 @@ fn bearer(h: &HeaderMap) -> Result<&str> {
         .ok_or(AUTH)
 }
 async fn actor(h: &HeaderMap) -> Result<Actor> {
-    let (org,email,role,app)=sqlx::query_as("select org,email,role,app from desk_sessions join desk_members using(org,email) where digest=$1 and expires>now()").bind(digest(bearer(h)?)).fetch_optional(db()).await?.ok_or(AUTH)?;
-    Ok(Actor {
-        org,
-        email,
-        role,
-        app,
-    })
+    let (org, email, app): (String, String, String) =
+        sqlx::query_as("select org,email,app from desk_sessions where digest=$1 and expires>now()")
+            .bind(digest(bearer(h)?))
+            .fetch_optional(db())
+            .await?
+            .ok_or(AUTH)?;
+    let a = directory::resolve(&org, &email, &app).await?;
+    if !matches!(app.as_str(), "Deskbook" | "MCP") {
+        let configs = install::configs(&org).await?;
+        let item = configs.iter().find(|i| i["name"] == app).ok_or(DENY)?;
+        if !install::allowed(item, &a.role) {
+            return Err(DENY);
+        }
+    }
+    Ok(a)
 }
 async fn login(Json(v): Json<V>) -> Result<Json<V>> {
     let org = field(&v, "org").to_lowercase();
     let email = field(&v, "email").to_lowercase();
-    let (role, hash): (String, String) =
-        sqlx::query_as("select role,secret from desk_members where org=$1 and email=$2")
-            .bind(&org)
-            .bind(&email)
-            .fetch_optional(db())
-            .await?
-            .ok_or(AUTH)?;
+    let (role, hash): (String, String) = sqlx::query_as(
+        "select role,secret from desk_members where org=$1 and email=$2 and not suspended",
+    )
+    .bind(&org)
+    .bind(&email)
+    .fetch_optional(db())
+    .await?
+    .ok_or(AUTH)?;
     let password = v["password"].as_str().unwrap_or_default().to_string();
     if !tokio::task::spawn_blocking(move || bcrypt::verify(password, &hash).unwrap_or(false))
         .await
@@ -106,35 +119,41 @@ async fn login(Json(v): Json<V>) -> Result<Json<V>> {
         email,
         role,
         app: "Deskbook".into(),
+        access: Default::default(),
     };
     Ok(Json(json!({"token":a.token("Deskbook").await?})))
 }
 async fn state(h: HeaderMap) -> Result<Json<V>> {
     let a = actor(&h).await?;
     let mut data = json!({"org":a.org,"email":a.email,"role":a.role,"app":a.app,"model":apps::provider(&a.org)});
-    let events:Vec<V>=sqlx::query_scalar("select (case when $2 then detail else (detail - 'steps' - 'context') || (case when detail->>'status'='Blocked' then jsonb_build_object('status','No matches') else '{}'::jsonb end) end) || jsonb_build_object('id',id,'actor',actor,'date',created) from desk_events where org=$1 and ($2 or (actor=$3 and $4='Deskbook')) order by id desc limit 500").bind(&a.org).bind(a.admin()|| (a.app=="Deskbook"&&a.role=="analyst")).bind(&a.email).bind(&a.app).fetch_all(db()).await?;
+    data["permissions"] = json!(a.access.permissions);
+    if let Some((model, _)) = install::model(&a.org).await? {
+        data["model"] = model["model"].clone()
+    }
+    let events:Vec<V>=sqlx::query_scalar("select (case when $2 then detail else (detail - 'steps' - 'context') || (case when detail->>'status'='Blocked' then jsonb_build_object('status','No matches') else '{}'::jsonb end) end) || jsonb_build_object('id',id,'actor',actor,'date',created) from desk_events where org=$1 and ($2 or (actor=$3 and $4='Deskbook')) order by id desc limit 500").bind(&a.org).bind(a.can("traces")).bind(&a.email).bind(&a.app).fetch_all(db()).await?;
     data["events"] = json!(events);
-    if a.role == "executive" && a.app == "Deskbook" {
+    if a.can("reports") && !a.can("traces") {
         let metrics:Vec<V>=sqlx::query_scalar("select jsonb_build_object('status',detail->>'status','app',detail->>'app') from desk_events where org=$1 order by id desc limit 500").bind(&a.org).fetch_all(db()).await?;
         data["metrics"] = json!(metrics);
     }
-    if a.admin() {
-        let docs: Vec<V> = sqlx::query_scalar(
-            "select to_jsonb(d)-'org'-'search' from desk_docs d where org=$1 order by id desc",
-        )
-        .bind(&a.org)
-        .fetch_all(db())
-        .await?;
+    if a.can("knowledge") || a.can("governance") {
+        let docs:Vec<V>=sqlx::query_scalar("select (to_jsonb(d)-'org'-'search') - (case when $2 then '' else 'body' end) from desk_docs d where org=$1 order by id desc").bind(&a.org).bind(a.can("knowledge")).fetch_all(db()).await?;
         data["docs"] = json!(docs);
-        data["rules"] = json!(engine::rules(&a.org).await?);
-        data["connections"] = apps::connections(&a.org);
-        let members: Vec<V> = sqlx::query_scalar(
-            "select jsonb_build_object('email',email,'role',role) from desk_members where org=$1",
-        )
-        .bind(&a.org)
-        .fetch_all(db())
-        .await?;
-        data["members"] = json!(members);
+    }
+    if a.can("governance") || a.can("apps") {
+        data["rules"] = json!(engine::rules(&a.org).await?)
+    }
+    if a.can("governance") {
+        data["versions"] = json!(policy::history(&a.org).await?)
+    }
+    if a.can("members") || a.can("governance") || a.can("apps") {
+        directory::list(&a.org, &mut data, a.can("members")).await?
+    }
+    if a.can("apps") {
+        data["installs"] = json!(install::list(&a.org).await?)
+    }
+    if a.app == "Deskbook" {
+        data["available"]=json!(install::configs(&a.org).await?.iter().filter(|c|install::allowed(c,&a.role)||a.can("governance")).map(|c|json!({"name":c["name"],"kind":c["kind"],"template":c["template"],"active":c["active"]})).collect::<Vec<_>>())
     }
     Ok(Json(data))
 }
@@ -156,7 +175,18 @@ async fn save_doc(org: &str, v: &V) -> Result<()> {
     {
         return Err(BAD);
     }
-    sqlx::query("insert into desk_docs(org,source,title,body,scope,owner) values($1,$2,$3,$4,$5,$6) on conflict(org,source,title) do update set body=excluded.body,scope=excluded.scope,owner=excluded.owner").bind(org).bind(source).bind(title).bind(body).bind(scope).bind(owner.to_lowercase()).execute(db()).await?;
+    let meta = if v["metadata"].is_null() {
+        json!({})
+    } else {
+        v["metadata"].clone()
+    };
+    if !meta
+        .as_object()
+        .is_some_and(|m| m.values().all(V::is_string))
+    {
+        return Err(Error(422, "Metadata must contain text key/value pairs"));
+    }
+    sqlx::query("insert into desk_docs(org,source,title,body,scope,owner,metadata) values($1,$2,$3,$4,$5,$6,$7) on conflict(org,source,title) do update set body=excluded.body,scope=excluded.scope,owner=excluded.owner,metadata=excluded.metadata").bind(org).bind(source).bind(title).bind(body).bind(scope).bind(owner.to_lowercase()).bind(meta).execute(db()).await?;
     Ok(())
 }
 async fn change(
@@ -176,51 +206,73 @@ async fn change(
         "query" => return Ok(Json(engine::ask(&a, &v).await?)),
         "tokens" if a.app == "Deskbook" => {
             let app = field(&v, "app");
-            if app.is_empty()
-                || app == "Deskbook"
-                || app == "Chatbot"
-                || app.len() > 80
-                || (!a.admin() && app != "MCP")
-            {
-                return Err(BAD);
+            if app == "MCP" {
+                if !a.can("chat") {
+                    return Err(DENY);
+                }
+            } else {
+                let items = install::configs(&a.org).await?;
+                let item = items
+                    .iter()
+                    .find(|i| i["name"] == app && install::allowed(i, &a.role))
+                    .ok_or(DENY)?;
+                if item["template"] == "Website" || (item["kind"] == "interface" && !a.can("chat"))
+                {
+                    return Err(DENY);
+                }
+                install::log(
+                    &a.org,
+                    item["id"].as_i64().unwrap(),
+                    json!({"action":"Token issued","message":a.email}),
+                )
+                .await?;
             }
             return Ok(Json(json!({"token":a.token(app).await?})));
         }
-        "documents" if a.admin() || (a.role == "admin" && a.app.starts_with("Import/")) => {
+        "documents" => {
             let mut doc = v;
-            if !a.admin() {
+            if !a.can("knowledge") {
+                let items = install::configs(&a.org).await?;
+                let item = items
+                    .iter()
+                    .find(|i| {
+                        i["name"] == a.app
+                            && i["kind"] == "ingestion"
+                            && i["template"] != "Website"
+                            && install::allowed(i, &a.role)
+                    })
+                    .ok_or(DENY)?;
                 doc["source"] = json!(a.app);
-                doc["scope"] = json!("internal")
-            }
-            save_doc(&a.org, &doc).await?
-        }
-        _ if !a.admin() => return Err(DENY),
-        "sync" => return Ok(Json(apps::sync(&a.org, &v).await?)),
-        "rules" => engine::add_rule(&a.org, v).await?,
-        "remove-rule" => {
-            sqlx::query("delete from desk_rules where org=$1 and id=$2")
-                .bind(a.org)
-                .bind(key)
-                .execute(db())
+                doc["scope"] = json!("internal");
+                save_doc(&a.org, &doc).await?;
+                install::log(
+                    &a.org,
+                    item["id"].as_i64().unwrap(),
+                    json!({"action":"Indexed","message":doc["title"]}),
+                )
                 .await?;
+            } else {
+                save_doc(&a.org, &doc).await?
+            }
         }
-        "remove-document" => {
+        "remove-document" if a.can("knowledge") => {
             sqlx::query("delete from desk_docs where org=$1 and id=$2")
                 .bind(a.org)
                 .bind(key)
                 .execute(db())
                 .await?;
         }
-        "members" => {
-            member(
-                &a.org,
-                field(&v, "email"),
-                field(&v, "role"),
-                field(&v, "password"),
-            )
-            .await?
+        "simulate" if a.can("governance") => return Ok(Json(engine::simulate(&a.org, &v).await?)),
+        "rules" | "remove-rule" | "rollback" if a.can("governance") => {
+            policy::change(&a, &action, &v).await?
         }
-        _ => return Err(BAD),
+        "directory" | "remove-entry" | "members" | "remove-member" | "suspend" | "revoke" => {
+            directory::change(&a, &action, &v).await?
+        }
+        "install" | "test-install" | "sync" | "pause" | "default" if a.can("apps") => {
+            return Ok(Json(install::manage(&a, &action, &v).await?));
+        }
+        _ => return Err(DENY),
     }
     Ok(Json(json!({"ok":true})))
 }
@@ -240,7 +292,7 @@ async fn member(org: &str, email: &str, role: &str, password: &str) -> Result<()
         .await
         .map_err(|_| BAD)?
         .map_err(|_| BAD)?;
-    let result = sqlx::query("insert into desk_members values($1,$2,$3,$4) on conflict do nothing")
+    let result = sqlx::query("insert into desk_members(org,email,role,secret) values($1,$2,$3,$4) on conflict do nothing")
         .bind(org)
         .bind(email.to_lowercase())
         .bind(role)
@@ -288,6 +340,7 @@ async fn main() {
         }
         _ => (),
     }
+    tokio::spawn(install::scheduler());
     let app = Application::configure()
         .with_routing(|r, _| {
             r.api(|router| {

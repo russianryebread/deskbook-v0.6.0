@@ -31,9 +31,6 @@ pub fn provider(org: &str) -> String {
         "Local excerpts".into()
     }
 }
-pub fn connections(org: &str) -> V {
-    json!({"Website":config(org,"SITE").is_some()})
-}
 async fn fetch(req: reqwest::RequestBuilder) -> Result<V> {
     req.send()
         .await
@@ -80,78 +77,115 @@ fn parse(raw: &str) -> (String, String, Vec<String>) {
             .collect(),
     )
 }
-async fn crawl(root: reqwest::Url) -> Result<Vec<(String, String)>> {
-    let c = client();
-    let mut docs = vec![];
-    let mut queue = vec![root.clone()];
+fn patterns(s: &str) -> Result<Vec<regex::Regex>> {
+    s.lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            regex::Regex::new(&format!("^{}$", regex::escape(s).replace(r"\*", ".*")))
+                .map_err(|_| BAD)
+        })
+        .collect()
+}
+async fn page(c: &Client, url: &reqwest::Url, key: &str) -> Result<(String, String, Vec<String>)> {
+    let mut req = c.get(url.clone());
+    if !key.is_empty() {
+        req = req.bearer_auth(key)
+    }
+    let mut res = req.send().await.map_err(|_| UPSTREAM)?;
+    if !res.status().is_success() {
+        return Err(Error(502, "Unsuccessful HTTP response"));
+    }
+    let mut raw = vec![];
+    while let Some(chunk) = res.chunk().await.map_err(|_| UPSTREAM)? {
+        if raw.len() + chunk.len() > 2_000_000 {
+            return Err(Error(422, "Page exceeds 2 MB"));
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    Ok(parse(&String::from_utf8_lossy(&raw)))
+}
+pub async fn crawl(config: &V, key: &str) -> Result<(Vec<(String, String, String)>, Vec<String>)> {
+    let root = reqwest::Url::parse(field(config, "url")).map_err(|_| BAD)?;
+    let client = install::connection(&root).await?;
+    walk(config, key, root, client).await
+}
+async fn walk(
+    c: &V,
+    key: &str,
+    root: reqwest::Url,
+    client: Client,
+) -> Result<(Vec<(String, String, String)>, Vec<String>)> {
+    let includes = patterns(field(c, "include"))?;
+    let excludes = patterns(field(c, "exclude"))?;
+    let allowed = |url: &reqwest::Url| {
+        let matches = |r: &regex::Regex| r.is_match(url.as_str()) || r.is_match(url.path());
+        !excludes.iter().any(matches) && (includes.is_empty() || includes.iter().any(matches))
+    };
+    let mut queue = std::collections::VecDeque::from([(root.clone(), 0)]);
     let mut seen = std::collections::HashSet::new();
-    while let Some(url) = queue.pop() {
-        if seen.len() >= 12 {
+    let mut docs = vec![];
+    let mut errors = vec![];
+    let limit = c["pages"].as_u64().unwrap_or(12) as usize;
+    let mut bytes = 0;
+    while let Some((url, depth)) = queue.pop_front() {
+        if seen.len() >= limit {
             break;
         }
         if !seen.insert(url.clone()) {
             continue;
         }
-        let mut res = c.get(url.clone()).send().await.map_err(|_| UPSTREAM)?;
-        if !res.status().is_success() || res.content_length().unwrap_or(0) > 2000000 {
+        if excludes
+            .iter()
+            .any(|r| r.is_match(url.as_str()) || r.is_match(url.path()))
+        {
             continue;
         }
-        let mut raw = Vec::new();
-        while let Some(chunk) = res.chunk().await.map_err(|_| UPSTREAM)? {
-            if raw.len() + chunk.len() > 2_000_000 {
-                return Err(UPSTREAM);
+        let (title, body, links) = match page(&client, &url, key).await {
+            Ok(p) => p,
+            Err(e) => {
+                errors.push(format!("{} · {}", url, e.1));
+                continue;
             }
-            raw.extend_from_slice(&chunk);
+        };
+        if allowed(&url) {
+            bytes += body.len();
+            if bytes > 64_000_000 {
+                errors.push("64 MB crawl budget reached".into());
+                break;
+            }
+            if body.is_empty() || title.len() + url.as_str().len() > 490 {
+                errors.push(format!("{url} · Empty content or oversized title"))
+            } else {
+                docs.push((format!("{title} · {url}"), body, url.to_string()))
+            }
         }
-        let (title, body, links) = parse(&String::from_utf8_lossy(&raw));
-        docs.push((format!("{title} · {url}"), body));
-        for href in links {
+        if depth >= c["depth"].as_u64().unwrap_or(3) {
+            continue;
+        }
+        for href in links
+            .into_iter()
+            .take(c["links"].as_u64().unwrap_or(100) as usize)
+        {
             if let Ok(mut link) = url.join(&href) {
                 link.set_fragment(None);
                 if link.origin() == root.origin()
+                    && link.username().is_empty()
+                    && link.password().is_none()
                     && (link.path() == root.path()
                         || link
                             .path()
                             .starts_with(&format!("{}/", root.path().trim_end_matches('/'))))
+                    && allowed(&link)
+                    && !seen.contains(&link)
+                    && queue.len() < limit * 2
                 {
-                    queue.push(link)
+                    queue.push_back((link, depth + 1))
                 }
             }
         }
     }
-
-    Ok(docs)
-}
-
-pub async fn sync(org: &str, v: &V) -> Result<V> {
-    let app = field(v, "source");
-    if app != "Website" {
-        return Err(BAD);
-    }
-    let url = config(org, "SITE").ok_or(Error(422, "Configure this workspace connection first"))?;
-    let root = reqwest::Url::parse(&url).map_err(|_| BAD)?;
-    if root.scheme() != "https" || root.password().is_some() || !root.username().is_empty() {
-        return Err(BAD);
-    }
-    let docs = crawl(root).await?;
-    let mut count = 0;
-    for (title, body) in docs {
-        if !body.trim().is_empty() && !title.is_empty() {
-            save_doc(
-                org,
-                &json!({"source":app,"title":title,"body":body,"scope":"internal"}),
-            )
-            .await?;
-            count += 1
-        }
-    }
-    if count == 0 {
-        return Err(Error(
-            422,
-            "No readable HTML pages found at the configured URL",
-        ));
-    }
-    Ok(json!({"count":count}))
+    Ok((docs, errors))
 }
 pub async fn public(Json(v): Json<V>) -> Result<Json<V>> {
     Ok(Json(
@@ -161,6 +195,7 @@ pub async fn public(Json(v): Json<V>) -> Result<Json<V>> {
                 role: "anonymous".into(),
                 email: "Guest".into(),
                 app: "Chatbot".into(),
+                access: Default::default(),
             },
             &v,
         )
@@ -169,7 +204,12 @@ pub async fn public(Json(v): Json<V>) -> Result<Json<V>> {
 }
 pub async fn mcp(h: HeaderMap, Json(v): Json<V>) -> Result<Response> {
     let a = actor(&h).await?;
-    if a.app != "MCP" {
+    if a.app != "MCP"
+        && !install::configs(&a.org)
+            .await?
+            .iter()
+            .any(|c| c["name"] == a.app && c["template"] == "MCP")
+    {
         return Err(DENY);
     }
     let result=match field(&v,"method"){
@@ -198,7 +238,9 @@ async fn crawl_checks_origin_path_and_cycles() {
 .route("/docs/next",axum::routing::get(||async{"<p>Second</p><a href='/docs#top'>Back</a>"}))
 .route("/docsecret",axum::routing::get(||async{"<p>Outside</p>"}));
     let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
-    let pages = crawl(url.parse().unwrap()).await.unwrap();
+    let (pages, _) = walk(&json!({}), "", url.parse().unwrap(), client())
+        .await
+        .unwrap();
     task.abort();
     assert_eq!(
         pages.iter().map(|p| p.1.as_str()).collect::<Vec<_>>(),

@@ -18,46 +18,6 @@ pub async fn add_rule(org: &str, v: V) -> Result<()> {
         .await?;
     Ok(())
 }
-fn decision(
-    a: &Actor,
-    q: &str,
-    source: &str,
-    scope: &str,
-    owner: &str,
-    rules: &[V],
-) -> (&'static str, Vec<V>) {
-    let staff = matches!(
-        a.role.as_str(),
-        "employee" | "admin" | "analyst" | "executive"
-    );
-    match scope {
-        "public" => (),
-        "internal" if staff => (),
-        "customer"
-            if a.role == "admin"
-                || (a.role == "customer" && !owner.is_empty() && owner == a.email) => {}
-        _ => return ("Restricted classification", vec![]),
-    }
-    let matched: Vec<_> = rules
-        .iter()
-        .filter(|r| {
-            [("source", source), ("role", &a.role), ("app", &a.app)]
-                .iter()
-                .all(|(k, val)| field(r, k) == "*" || field(r, k) == *val)
-                && q.to_lowercase()
-                    .contains(&field(r, "contains").to_lowercase())
-        })
-        .cloned()
-        .collect();
-    let reason = if matched.is_empty() {
-        "No matching grant"
-    } else if matched.iter().any(|r| r["effect"] != "allow") {
-        "Explicit denial"
-    } else {
-        "Allowed"
-    };
-    (reason, matched)
-}
 fn excerpt(body: &str, q: &str) -> String {
     let terms: Vec<_> = q
         .split(|c: char| !c.is_alphanumeric())
@@ -92,7 +52,45 @@ fn record_lookup() {
     assert!(identifiers("What is the warranty?").is_empty());
 }
 
+pub async fn simulate(org: &str, v: &V) -> Result<V> {
+    let a = if field(v, "email") == "Guest" {
+        Actor {
+            org: org.into(),
+            email: "Guest".into(),
+            role: "anonymous".into(),
+            app: "Chatbot".into(),
+            access: Default::default(),
+        }
+    } else {
+        directory::resolve(org, field(v, "email"), field(v, "app"))
+            .await
+            .map_err(|_| Error(422, "Choose an active member"))?
+    };
+    evaluate(&a, v, true).await
+}
 pub async fn ask(a: &Actor, v: &V) -> Result<V> {
+    evaluate(a, v, false).await
+}
+async fn evaluate(a: &Actor, v: &V, preview: bool) -> Result<V> {
+    if a.role != "anonymous"
+        && a.role != "admin"
+        && !a.access.permissions.iter().any(|p| p == "chat")
+    {
+        return Err(DENY);
+    }
+    let configs = install::configs(&a.org).await?;
+    let interface = configs.iter().find(|i| i["name"] == a.app);
+    if !matches!(a.app.as_str(), "Deskbook" | "Chatbot" | "MCP")
+        && !interface.is_some_and(|i| i["kind"] == "interface" && install::allowed(i, &a.role))
+    {
+        return Err(DENY);
+    }
+    let model = install::model(&a.org).await?;
+    let limit = model
+        .as_ref()
+        .and_then(|(c, _)| c["context"].as_u64())
+        .unwrap_or(4) as usize;
+
     let q = field(v, "query");
     if q.is_empty() || q.len() > 1500 || a.app.starts_with("Import/") {
         return Err(BAD);
@@ -102,8 +100,15 @@ pub async fn ask(a: &Actor, v: &V) -> Result<V> {
     } else {
         field(v, "thread").chars().take(120).collect()
     };
-    let rules = rules(&a.org).await?;
-    let rows=sqlx::query("with terms as (select to_tsquery('english',string_agg(quote_literal(word),' | ')) t from unnest(tsvector_to_array(to_tsvector('english',$2))) word) select id,title,source,scope,owner,body,ts_rank(search,t) score from desk_docs,terms where org=$1 and search @@ t
+    let mut rules = rules(&a.org).await?;
+    if preview && !v["draft"].is_null() {
+        let mut r = policy::draft(&v["draft"])?;
+        let id = v["draft"]["id"].as_i64().unwrap_or(-1);
+        r["id"] = json!(id);
+        rules.retain(|x| x["id"] != id);
+        rules.insert(0, r);
+    }
+    let rows=sqlx::query("with terms as (select to_tsquery('english',string_agg(quote_literal(word),' | ')) t from unnest(tsvector_to_array(to_tsvector('english',$2))) word) select id,title,source,scope,owner,metadata,body,ts_rank(search,t) score from desk_docs,terms where org=$1 and search @@ t
  and not exists (select 1 from unnest($3::text[]) ref where not ref=any(regexp_split_to_array(lower(title || ' ' || body),'[^a-z0-9-]+')))
  order by score desc,id limit 100").bind(&a.org).bind(q).bind(identifiers(q)).fetch_all(db()).await?;
     let mut steps = vec![];
@@ -111,15 +116,30 @@ pub async fn ask(a: &Actor, v: &V) -> Result<V> {
     for row in rows {
         let source: &str = row.get("source");
         let scope: &str = row.get("scope");
-        let (mut reason, matched) = decision(a, q, source, scope, row.get("owner"), &rules);
+        let doc = json!({"id":row.get::<i64,_>("id"),"source":source,"scope":scope,"owner":row.get::<&str,_>("owner"),"metadata":row.get::<V,_>("metadata")});
+        let ingestion = configs
+            .iter()
+            .find(|c| c["name"] == source && c["kind"] == "ingestion");
+        let limits = interface
+            .into_iter()
+            .chain(ingestion)
+            .map(install::assigned)
+            .collect::<Vec<_>>();
+        let (mut reason, matched) =
+            policy::decide(&policy::Input { a, q, doc: &doc }, &rules, &limits);
         if reason == "Allowed" {
-            if context.len() == 4 {
+            if context.len() >= limit {
                 reason = "Context limit"
             } else {
                 context.push(json!({"source":source,"title":row.get::<&str,_>("title"),"text":excerpt(row.get("body"),q)}))
             }
         }
         steps.push(json!({"document":row.get::<i64,_>("id"),"title":row.get::<&str,_>("title"),"scope":scope,"source":source,"reason":reason,"rules":matched,"score":row.get::<f32,_>("score")}));
+    }
+    if preview {
+        return Ok(
+            json!({"steps":steps,"sources":context.iter().map(|d|&d["title"]).collect::<Vec<_>>()}),
+        );
     }
     let (status, answer) = if context.is_empty() {
         (
@@ -131,7 +151,11 @@ pub async fn ask(a: &Actor, v: &V) -> Result<V> {
             "I couldn't find accessible information for that question.".to_owned(),
         )
     } else {
-        match apps::generate(&a.org, q, &context).await {
+        match if let Some((c, k)) = &model {
+            install::complete(c, k, q, &context).await
+        } else {
+            apps::generate(&a.org, q, &context).await
+        } {
             Ok(s) => ("Answered", s),
             Err(_) => (
                 "Failed",
@@ -147,7 +171,10 @@ pub async fn ask(a: &Actor, v: &V) -> Result<V> {
     trace["model"] = json!(if context.is_empty() {
         "Skipped".into()
     } else {
-        apps::provider(&a.org)
+        model
+            .as_ref()
+            .map(|(c, _)| field(c, "model").to_string())
+            .unwrap_or_else(|| apps::provider(&a.org))
     });
     sqlx::query("insert into desk_events(org,actor,detail) values($1,$2,$3)")
         .bind(&a.org)
@@ -155,6 +182,14 @@ pub async fn ask(a: &Actor, v: &V) -> Result<V> {
         .bind(trace)
         .execute(db())
         .await?;
+    if let Some(item) = interface {
+        install::log(
+            &a.org,
+            item["id"].as_i64().unwrap(),
+            json!({"action":"Query","message":status}),
+        )
+        .await?
+    }
     if !a.admin() && status == "Blocked" {
         response["status"] = json!("No matches")
     }
@@ -271,6 +306,10 @@ pub async fn seed() -> Result<()> {
                 email: email.into(),
                 role: role.into(),
                 app: app.into(),
+                access: directory::Access {
+                    groups: vec![],
+                    permissions: vec!["chat".into(), "internal".into()],
+                },
             },
             &json!({"query":q,"thread":format!("sample-{t}")}),
         )
@@ -280,11 +319,30 @@ pub async fn seed() -> Result<()> {
 }
 #[test]
 fn guardrails() {
+    fn decision(
+        a: &Actor,
+        q: &str,
+        source: &str,
+        scope: &str,
+        owner: &str,
+        rules: &[V],
+    ) -> (&'static str, Vec<V>) {
+        policy::decide(
+            &policy::Input {
+                a,
+                q,
+                doc: &json!({"scope":scope,"owner":owner,"source":source}),
+            },
+            rules,
+            &[],
+        )
+    }
     let mut a = Actor {
         org: "a".into(),
         role: "customer".into(),
         email: "a@b".into(),
         app: "Chat".into(),
+        access: Default::default(),
     };
     let grant = json!({"source":"*","app":"*","role":"*","effect":"allow"});
     let rules = vec![grant.clone()];
