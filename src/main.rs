@@ -187,8 +187,8 @@ async fn state(h: HeaderMap) -> Result<Json<V>> {
     Ok(Json(data))
 }
 async fn trace(org: &str, id: i64) -> Result<V> {
-    Ok(sqlx::query_scalar("select detail || jsonb_build_object('id',id,'actor',actor,'date',created) from desk_events where org=$1 and id=$2")
-        .bind(org).bind(id).fetch_optional(db()).await?.ok_or(Error(404, "Trace not found"))?)
+    sqlx::query_scalar("select detail || jsonb_build_object('id',id,'actor',actor,'date',created) from desk_events where org=$1 and id=$2")
+        .bind(org).bind(id).fetch_optional(db()).await?.ok_or(Error(404, "Trace not found"))
 }
 async fn change(
     h: HeaderMap,
