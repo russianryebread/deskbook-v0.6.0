@@ -70,7 +70,7 @@ try {
   await dialog.getByLabel("Equals").last().selectOption("customer");
   await field("Test query", "PTO");
   await click("Run simulation");
-  await dialog.getByText("1 permitted sources").waitFor();
+  await dialog.getByText("1 permitted source").waitFor();
   await snap("simulate");
   await click("New rule");
   await done();
@@ -99,7 +99,7 @@ try {
   await click("Activate app");
   await done();
   await btn("Sync now");
-  await page.getByText("1 pages indexed", { exact: true }).first().waitFor();
+  await page.getByText("1 page indexed", { exact: true }).first().waitFor();
   await btn("Chat");
   await page.getByText("Model settings").click();
   await btn("Add model");

@@ -35,10 +35,7 @@ fn validate_expr(x: &V, depth: u8) -> Result<()> {
                 | "query"
                 | "scope"
         ) && !field(x, "value").is_empty()
-            && (x["field"] != "metadata" || !field(x, "key").is_empty()) =>
-        {
-            ()
-        }
+            && (x["field"] != "metadata" || !field(x, "key").is_empty()) => {}
         _ => return Err(Error(422, "Complete each policy condition")),
     }
     Ok(())
@@ -78,7 +75,7 @@ fn test(x: &V, i: &Input) -> bool {
             "group" => i.a.access.groups.iter().any(|g| g == value),
             "app" => i.a.app == value,
             "query" => i.q.to_lowercase().contains(&value.to_lowercase()),
-            "document" => i.doc["id"].to_string() == value,
+            "document" => value.parse::<i64>().is_ok_and(|id| i.doc["id"] == id),
             "source" | "scope" => field(i.doc, field(x, "field")) == value,
             "metadata" => field(&i.doc["metadata"], field(x, "key")) == value,
             _ => false,
@@ -105,16 +102,12 @@ pub fn decide(i: &Input, rules: &[V], limits: &[Vec<i64>]) -> (&'static str, Vec
     match field(i.doc, "scope") {
         "public" => (),
         "internal" if a.role == "admin" || a.access.permissions.iter().any(|x| x == "internal") => {
-            ()
         }
         "customer"
             if a.role == "admin"
                 || (a.role == "customer"
                     && !a.email.is_empty()
-                    && a.email == field(i.doc, "owner")) =>
-        {
-            ()
-        }
+                    && a.email == field(i.doc, "owner")) => {}
         _ => return ("Restricted classification", vec![]),
     }
     let mut matched = vec![];

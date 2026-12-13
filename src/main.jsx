@@ -649,7 +649,13 @@ function App() {
         start(result.thread);
         write("");
       }
-      if (path === "sync") notify(result.count + " pages indexed");
+      if (path === "sync")
+        notify(
+          result.count +
+            (result.count === 1 ? " page" : " pages") +
+            " indexed" +
+            (result.errors?.length ? " · See history for errors" : ""),
+        );
       if (path === "tokens") open("Access token", "copy", result);
       else show(null);
       const d = await api("state");
@@ -874,17 +880,18 @@ function App() {
               }}
             />
           )}
-          {page === "Chat" && can("apps") && (
-            <details className="panel">
-              <summary>
-                <IconSettings className="inline mr-2" size={18} />
-                Model settings
-              </summary>
-              <div className="stack mt-5">
-                <Apps models {...{ data, open, run, busy }} />
-              </div>
-            </details>
-          )}
+          {(page === "Chat" || (page === "Apps" && !can("chat"))) &&
+            can("apps") && (
+              <details className="panel">
+                <summary>
+                  <IconSettings className="inline mr-2" size={18} />
+                  Model settings
+                </summary>
+                <div className="stack mt-5">
+                  <Apps models {...{ data, open, run, busy }} />
+                </div>
+              </details>
+            )}
           {page === "Chat" && (
             <div className="stack max-w-3xl w-full mx-auto">
               <div className="line">
@@ -958,6 +965,14 @@ function App() {
             </div>
           )}
           {page === "Apps" && <Apps {...{ data, open, run, busy }} />}
+          {page === "Apps" &&
+            !data.permissions.length &&
+            !data.available.length && (
+              <div className="panel">
+                No apps or permissions assigned. Contact your workspace
+                administrator.
+              </div>
+            )}
         </article>
       </main>
       <Dialog

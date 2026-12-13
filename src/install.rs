@@ -13,9 +13,9 @@ fn cipher(org: &str) -> Result<Aes256Gcm> {
             422,
             "Set a strong APP_KEY before storing credentials",
         ))?;
-    Ok(Aes256Gcm::new(
-        &Sha256::digest(format!("deskbook-v1:{org}:{key}")).into(),
-    ))
+    Ok(Aes256Gcm::new(&Sha256::digest(format!(
+        "deskbook-v1:{org}:{key}"
+    ))))
 }
 fn seal(org: &str, value: &str) -> Result<String> {
     if value.is_empty() {
@@ -139,6 +139,12 @@ pub async fn complete(c: &V, key: &str, q: &str, docs: &[V]) -> Result<String> {
     let mut body = json!({"model":c["model"],"max_tokens":c["tokens"],"temperature":c["temperature"],"top_p":c["topP"]});
     let anthropic = c["template"] == "Anthropic";
     if anthropic {
+        // Anthropic models may reject setting both sampling controls.
+        if c["topP"].as_f64() == Some(1.) {
+            body.as_object_mut().unwrap().remove("top_p");
+        } else {
+            body.as_object_mut().unwrap().remove("temperature");
+        }
         req = req
             .header("anthropic-version", "2023-06-01")
             .header("x-api-key", key);
@@ -161,7 +167,10 @@ pub async fn complete(c: &V, key: &str, q: &str, docs: &[V]) -> Result<String> {
         .await
         .map_err(|_| FAIL)?;
     let text = if anthropic {
-        &r["content"][0]["text"]
+        &r["content"]
+            .as_array()
+            .and_then(|items| items.iter().find(|part| part["text"].is_string()))
+            .ok_or(FAIL)?["text"]
     } else {
         &r["choices"][0]["message"]["content"]
     };
@@ -232,6 +241,12 @@ fn clean(v: &V) -> Result<V> {
         ("ingestion", "Markdown" | "Custom") | ("interface", "Chat" | "MCP" | "Custom") => (),
         _ => return Err(BAD),
     }
+    if !field(v, "url").is_empty() {
+        let url = Url::parse(field(v, "url")).map_err(|_| BAD)?;
+        if url.password().is_some() || !url.username().is_empty() {
+            return Err(Error(422, "Use the separate credential field"));
+        }
+    }
     if v["kind"] != "model"
         && (directory::strings(&v["roles"]).is_empty()
             || !v["policies"]
@@ -249,7 +264,9 @@ async fn probe(c: &V, key: &str) -> Result<String> {
     }
     if c["template"] == "Website" {
         let mut one = c.clone();
+        // Probe reachability even if the root is only a navigation page.
         one["pages"] = json!(1);
+        one["include"] = json!("");
         let (docs, errors) = apps::crawl(&one, key).await?;
         if docs.is_empty() {
             return Err(Error(
@@ -280,7 +297,7 @@ pub async fn manage(a: &Actor, action: &str, v: &V) -> Result<V> {
     let org = &a.org;
     let key = v["id"].as_i64().unwrap_or(0);
     if action == "sync" {
-        return sync(org, key).await;
+        return sync(org, key, false).await;
     }
     let old: Option<(V, String)> =
         sqlx::query_as("select config,credential from desk_installations where org=$1 and id=$2")
@@ -291,9 +308,9 @@ pub async fn manage(a: &Actor, action: &str, v: &V) -> Result<V> {
     if key != 0 && old.is_none() {
         return Err(DENY);
     }
-    let mut tx = db().begin().await?;
-    let (id, label) = match action {
+    let (id, label, mut tx) = match action {
         "pause" | "default" => {
+            let mut tx = db().begin().await?;
             if old.is_none() {
                 return Err(BAD);
             }
@@ -313,7 +330,7 @@ pub async fn manage(a: &Actor, action: &str, v: &V) -> Result<V> {
                 .await?;
                 if sqlx::query("update desk_installations set is_default=true where org=$1 and id=$2 and active and kind='model'").bind(org).bind(key).execute(&mut *tx).await?.rows_affected()==0{return Err(BAD)}
             }
-            (key, action)
+            (key, action, tx)
         }
         "test-install" | "install" => {
             let c = clean(v)?;
@@ -346,6 +363,7 @@ pub async fn manage(a: &Actor, action: &str, v: &V) -> Result<V> {
                     return Ok(json!({"message":message}));
                 }
             }
+            let mut tx = db().begin().await?;
             let encrypted = seal(org, &secret)?;
             let name = field(&c, "name");
             let kind = field(&c, "kind");
@@ -365,7 +383,7 @@ pub async fn manage(a: &Actor, action: &str, v: &V) -> Result<V> {
                     .await?;
                 key
             };
-            (id, if active { "Activated" } else { "Saved draft" })
+            (id, if active { "Activated" } else { "Saved draft" }, tx)
         }
         _ => return Err(BAD),
     };
@@ -378,8 +396,8 @@ pub async fn manage(a: &Actor, action: &str, v: &V) -> Result<V> {
     tx.commit().await?;
     Ok(json!({"id":id}))
 }
-pub async fn sync(org: &str, key: i64) -> Result<V> {
-    let (c,k):(V,String)=sqlx::query_as("update desk_installations set lease=now()+interval '31 minutes', next_run=now()+((config->>'hours')::int*interval '1 hour') where org=$1 and id=$2 and active and config->>'template'='Website' and (lease is null or lease<now()) returning config,credential").bind(org).bind(key).fetch_optional(db()).await?.ok_or(Error(409,"Site is paused or syncing"))?;
+pub async fn sync(org: &str, key: i64, scheduled: bool) -> Result<V> {
+    let (c,k):(V,String)=sqlx::query_as("update desk_installations set lease=now()+interval '31 minutes', next_run=now()+((config->>'hours')::int*interval '1 hour') where org=$1 and id=$2 and active and config->>'template'='Website' and (not $3 or next_run<=now()) and (lease is null or lease<now()) returning config,credential").bind(org).bind(key).bind(scheduled).fetch_optional(db()).await?.ok_or(Error(409,"Site is paused or syncing"))?;
     let job = async {
         let (docs, errors) = apps::crawl(&c, &open(org, &k)?).await?;
         let mut count = 0;
@@ -398,7 +416,7 @@ pub async fn sync(org: &str, key: i64) -> Result<V> {
             count += 1
         }
         Ok(
-            json!({"action":"Website sync","count":count,"errors":errors,"message":format!("{count} pages indexed")}),
+            json!({"action":if scheduled{"Scheduled sync"}else{"Website sync"},"count":count,"errors":errors,"message":format!("{count} pages indexed")}),
         )
     };
     let result = tokio::time::timeout(std::time::Duration::from_secs(1800), job)
@@ -420,11 +438,92 @@ pub async fn sync(org: &str, key: i64) -> Result<V> {
     .await?;
     result
 }
+async fn due_sites() -> Result<Vec<(String, i64)>> {
+    Ok(sqlx::query_as(
+        "select org,id from desk_installations
+        where active and next_run<=now() and (lease is null or lease<now())
+        order by next_run limit 10",
+    )
+    .fetch_all(db())
+    .await?)
+}
 pub async fn scheduler() {
     loop {
-        if let Ok(rows)=sqlx::query_as::<_,(String,i64)>("select org,id from desk_installations where active and next_run<=now() and (lease is null or lease<now()) limit 10").fetch_all(db()).await{
-for (org,key) in rows{tokio::spawn(async move{let _=sync(&org,key).await;});}
-}
+        match due_sites().await {
+            Ok(rows) => {
+                for (org, key) in rows {
+                    tokio::spawn(async move {
+                        let _ = sync(&org, key, true).await;
+                    });
+                }
+            }
+            Err(e) => eprintln!("Schedule check failed: {}", e.1),
+        }
         tokio::time::sleep(std::time::Duration::from_secs(30)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn endpoint_policy() {
+        for addr in [
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "169.254.169.254",
+            "10.0.0.3",
+            "fc00::1",
+        ] {
+            assert!(!public_ip(addr.parse().unwrap()))
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a local PostgreSQL database and test origin"]
+    async fn recurring_sync() {
+        dotenvy::dotenv().ok();
+        assert_eq!(env::var("APP_ENV").unwrap(), "local");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&env::var("DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        DB.set(pool).unwrap();
+        // Session-private tables shadow development tables for the duration of this test.
+        sqlx::raw_sql(
+            "create temp table desk_installations (like public.desk_installations including all);
+        create temp table desk_runs (like public.desk_runs including all);
+        create temp table desk_docs (like public.desk_docs including all);",
+        )
+        .execute(db())
+        .await
+        .unwrap();
+        let secret = seal("first", "fixture key").unwrap();
+        assert_eq!(open("first", &secret).unwrap(), "fixture key");
+        assert!(open("second", &secret).is_err());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:8138")
+            .await
+            .unwrap();
+        let server = axum::Router::new().route(
+            "/",
+            axum::routing::get(|| async { "<p>Scheduled content</p>" }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let config =
+            json!({"name":"Daily","template":"Website","url":"http://127.0.0.1:8138","hours":24});
+        sqlx::query("insert into desk_installations(id,org,name,kind,config,active,next_run) values(1,'first','Daily','ingestion',$1,true,now()),(2,'second','Daily','ingestion',$1,true,now()+interval '1 day')").bind(config).execute(db()).await.unwrap();
+        assert_eq!(due_sites().await.unwrap(), vec![("first".into(), 1)]);
+        assert!(sync("second", 1, true).await.is_err());
+        assert_eq!(sync("first", 1, true).await.unwrap()["count"], 1);
+        assert!(due_sites().await.unwrap().is_empty());
+        assert!(sync("first", 1, true).await.is_err());
+        let org: String = sqlx::query_scalar("select org from desk_docs")
+            .fetch_one(db())
+            .await
+            .unwrap();
+        assert_eq!(org, "first");
+        task.abort();
     }
 }

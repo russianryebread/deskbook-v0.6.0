@@ -124,6 +124,7 @@ async fn walk(
     };
     let mut queue = std::collections::VecDeque::from([(root.clone(), 0)]);
     let mut seen = std::collections::HashSet::new();
+    let mut queued = std::collections::HashSet::new();
     let mut docs = vec![];
     let mut errors = vec![];
     let limit = c["pages"].as_u64().unwrap_or(12) as usize;
@@ -176,9 +177,12 @@ async fn walk(
                         || link
                             .path()
                             .starts_with(&format!("{}/", root.path().trim_end_matches('/'))))
-                    && allowed(&link)
+                    && !excludes
+                        .iter()
+                        .any(|r| r.is_match(link.as_str()) || r.is_match(link.path()))
                     && !seen.contains(&link)
                     && queue.len() < limit * 2
+                    && queued.insert(link.clone())
                 {
                     queue.push_back((link, depth + 1))
                 }
@@ -241,6 +245,20 @@ async fn crawl_checks_origin_path_and_cycles() {
     let (pages, _) = walk(&json!({}), "", url.parse().unwrap(), client())
         .await
         .unwrap();
+    let (only_child, _) = walk(
+        &json!({"include":"/docs/*","depth":1}),
+        "",
+        url.parse().unwrap(),
+        client(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(only_child.len(), 1);
+    assert_eq!(only_child[0].1, "Second");
+    let (no_child, _) = walk(&json!({"depth":0}), "", url.parse().unwrap(), client())
+        .await
+        .unwrap();
+    assert_eq!(no_child.len(), 1);
     task.abort();
     assert_eq!(
         pages.iter().map(|p| p.1.as_str()).collect::<Vec<_>>(),

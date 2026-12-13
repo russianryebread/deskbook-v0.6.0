@@ -357,7 +357,10 @@ function Simulator({ data, api, draft }) {
   const [email, user] = useState(data.email),
     [app, choose] = useState("Deskbook"),
     [query, type] = useState(""),
-    [out, result] = useState(null);
+    [preview, savePreview] = useState(null);
+  const fingerprint = JSON.stringify([draft, email, app, query]);
+  const result = (out) => savePreview({ fingerprint, out });
+  const out = preview?.fingerprint === fingerprint ? preview.out : null;
   return (
     <div className="panel stack">
       <h2>Simulate access</h2>
@@ -380,7 +383,9 @@ function Simulator({ data, api, draft }) {
           label="Requesting app"
           value={email === "Guest" ? "Chatbot" : app}
           set={choose}
-          list={options(data).app}
+          list={options(data).app.filter(
+            (x) => email === "Guest" || x !== "Chatbot",
+          )}
         />
       </div>
       <label>
@@ -402,7 +407,10 @@ function Simulator({ data, api, draft }) {
       {out?.error && <strong role="alert">{out.error}</strong>}
       {out?.steps && (
         <>
-          <b>{out.sources.length} permitted sources</b>
+          <b>
+            {out.sources.length} permitted{" "}
+            {out.sources.length === 1 ? "source" : "sources"}
+          </b>
           {out.steps.map((s) => (
             <div key={s.document}>
               <b>
@@ -1107,7 +1115,9 @@ export function Apps({ data, open, run, busy, models = false }) {
                         </Button>
                       )
                     ) : (
-                      data.available.some((x) => x.name === i.name) && (
+                      data.available.some(
+                        (x) => x.name === i.name && x.eligible,
+                      ) && (
                         <Btn onClick={() => run("tokens", { app: i.name })}>
                           Issue token
                         </Btn>

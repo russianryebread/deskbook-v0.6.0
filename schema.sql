@@ -37,3 +37,6 @@ CREATE TABLE IF NOT EXISTS desk_runs(
  id bigserial PRIMARY KEY, org text NOT NULL, installation bigint NOT NULL,
  created timestamptz DEFAULT now(), detail jsonb NOT NULL);
 CREATE INDEX IF NOT EXISTS desk_run_history ON desk_runs(org,installation,id DESC);
+-- Preserve existing conversations and isolate future accounts that reuse a removed address.
+ALTER TABLE desk_members ADD COLUMN IF NOT EXISTS history_start timestamptz NOT NULL DEFAULT '-infinity';
+ALTER TABLE desk_members ALTER COLUMN history_start SET DEFAULT now();

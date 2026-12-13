@@ -175,7 +175,7 @@ pub async fn change(a: &Actor, action: &str, v: &V) -> Result<()> {
                             .map_err(|_| BAD)?,
                     )
                 };
-                sqlx::query("insert into desk_members(org,email,role,secret,profile) values($1,$2,$3,coalesce($4,''),$5) on conflict(org,email) do update set profile=$5,role=$3,secret=coalesce($4,desk_members.secret)").bind(org).bind(&email).bind(role).bind(hash).bind(profile).execute(&mut *tx).await?;
+                sqlx::query("insert into desk_members(org,email,role,secret,profile) values($1,$2,$3,coalesce($4,''),$5) on conflict(org,email) do update set history_start=case when desk_members.role<>$3 then now() else desk_members.history_start end,profile=$5,role=$3,secret=coalesce($4,desk_members.secret)").bind(org).bind(&email).bind(role).bind(hash).bind(profile).execute(&mut *tx).await?;
             }
             "remove-member" => {
                 sqlx::query("delete from desk_members where org=$1 and email=$2")

@@ -14,7 +14,7 @@ cargo build --locked
 ./serve
 ```
 
-Run the seed command **once** on a fresh development database. It creates workspace `demo`, the accounts from [LOGIN.md](LOGIN.md), five documents, sample grants, and sample conversations. The credentials are public test fixtures. Keep the seeded server on loopback. To restart an existing workspace run only `./serve`. The wrapper uses in-memory Laravel middleware settings and stores Deskbook session hashes in PostgreSQL.
+Run the seed command **once** on a fresh development database. It creates workspace `demo`, the accounts from [LOGIN.md](LOGIN.md), five documents, sample grants, and sample conversations. The credentials are public test fixtures. Existing installations upgrade additively at server startup. Do not reseed. Keep the seeded server on loopback. To restart an existing workspace run only `./serve`. The wrapper uses in-memory Laravel middleware settings and stores Deskbook session hashes in PostgreSQL.
 
 Open [Deskbook](http://127.0.0.1:8000). To add a separate workspace, supply `ORG`, `EMAIL`, and `PASSWORD` through your shell environment and run `./serve create`. Use lowercase workspace slugs with letters, digits and hyphens. Passwords must be 10–72 bytes. A new workspace has no grants.
 
@@ -27,26 +27,48 @@ Open [Deskbook](http://127.0.0.1:8000). To add a separate workspace, supply `ORG
 
 ## Governance and retrieval
 
-- Access requires an explicit allow. All fields in a rule must match. The optional query condition is a case-insensitive substring. A matching deny wins. Use classification and ownership for confidentiality because users control their wording.
+- Access requires an explicit allow. All root filters must match. Additional conditions support AND, OR, and single-child NOT. Conditions in a branch narrow its ancestors. Each sibling is evaluated independently. Only matching leaves decide access, with a deny inherited down its branch. Assigned grants constrain both the requesting interface and the ingestion source. These assignments never suppress denials. The optional query condition is a case-insensitive substring. A matching deny wins. Use classification and ownership for confidentiality because users control their wording.
 - Internal documents are staff-only. Customer documents require an exact authenticated owner email or an admin. Public documents still require a grant. Anonymous requests always use the Chatbot identity.
 - Admins manage documents, members, and rules. Analysts and admins have privileged access to full workspace traces, including historical context. Give these roles only to trusted auditors. Executives see aggregate activity. Other members see their own conversations. Removing a document or grant leaves audit history intact.
-- Each question runs an independent English full-text search. PostgreSQL ranks up to 100 candidates. Mixed letter and number identifiers such as DB-2048 must match exactly. Up to four permitted excerpts of 800 characters each enter the context. Thread IDs group turns for inspection. Prior turns are excluded from model input.
+- Each question runs an independent English full-text search. PostgreSQL ranks up to 100 candidates. Mixed letter and number identifiers such as DB-2048 must match exactly. By default up to four permitted excerpts of 800 characters each enter the context. Model settings allow 1–32 excerpts. Thread IDs group turns for inspection. Prior turns are excluded from model input.
 - The dashboard and conversation viewer load the latest 500 relevant requests. The database retains older events. This release has no automatic audit retention or deletion policy.
 
-## Connect a site and model
+## Publish and inspect policies
 
-Set workspace-specific environment values and restart. For a workspace called `north-team`, the prefix is `DESK_NORTH_TEAM_`.
+Choose **Governance → New rule** or **Edit**. Select the root filters and add conditions and branches. Source, role, group, app, email and document selectors are exact matches. Document metadata uses a JSON object with string values, for example `{"region":"west"}`. Before publishing, run a test query as an active member or Guest. Simulation substitutes the draft into the live rule set, evaluates the same candidates and permissions, and skips model calls and audit writes. Version history restores the entire policy set as a new version. It leaves membership and app settings unchanged.
 
-| Demo variable | Purpose |
+**Traces** groups the most recent turns by user, app and thread. Select an answer to inspect its saved rule paths, ranking, classifications, context and citations. A historical decision remains visible after the responsible rule changes.
+
+## Roles and groups
+
+Admins can define roles and groups in **Members**. Add people to groups in the member editor. Groups are policy conditions. Custom roles begin empty. Additional member capabilities are additive, except on customer accounts. The email is the fixed account identifier. Edit another member to change their profile, role, groups, grants or password. Edits and suspension revoke sessions and app tokens. Suspension prevents new logins. Role permissions are reloaded on each authenticated request.
+
+| Capability | Access |
 | --- | --- |
-| `DESK_DEMO_SITE` | Operator-approved HTTPS root, for example `https://docs.example.com/help/` |
-| `DESK_DEMO_AI_URL` | Full OpenAI-compatible chat completions URL |
-| `DESK_DEMO_AI_MODEL` | Model identifier |
-| `DESK_DEMO_AI_KEY` | Optional bearer secret |
+| chat | Send queries and issue permitted interface tokens |
+| internal | Pass the internal classification check, subject to policy |
+| knowledge | Read and manage all source documents |
+| governance | Manage policies and simulate access |
+| reports | Workspace aggregates |
+| traces | Full conversations and decision records |
+| apps | Manage external connections, including where authorized context is sent |
+| members | Manage customer accounts. Admins manage staff, roles and groups |
 
-Select **Apps → Sync website**. A manual sync follows up to 12 URLs on the same origin under the root path, ignores redirects, and extracts static HTML. Imported pages default to internal on each sync. Review classifications after syncing. Pages removed upstream require manual removal. Use a trusted root and respect site permissions.
+## Install apps and websites
 
-With no model URL, Deskbook returns local excerpts with source titles. With a URL, the configured service receives the question and approved context. Other protocols need a compatible adapter. Use a provider approved for the workspace's data.
+Use **Apps → Create app**. Choose ingestion (Website, Markdown or Custom) or interface (Chat, MCP or Custom). A custom integration runs in your SDK client. Its optional health URL receives a GET during testing. Local templates validate their configuration without contacting a remote platform. Choose roles allowed to issue tokens and optional grants, test the connection, and activate. Saving a draft deactivates the installation. Pausing or editing revokes issued installation tokens. Installation names are stable identities. Tokens use the issuing member's permissions. The built-in chat identity is Deskbook.
+
+For each website, enter a root URL, a schedule in hours (default 24), and page, link and depth limits. Depth zero fetches only the root. Use one wildcard pattern per line against the path or full URL. Exclusions prevent fetching. Includes filter indexed pages and permit traversal through intermediate pages. The crawler stays within the root path and origin, skips redirects, reads static HTML and limits each response to 2 MB. A job has a 30-minute timeout and a 64 MB text budget. Only sync sites you have permission to process.
+
+Activate, then select **Sync now** for immediate indexing. The server checks every 30 seconds for due sites. Each run advances the next due time and acquires a database lease. Keep the server running for recurring syncs. Open installation history to review the latest 40 activities and page errors. Website content is indexed as internal under the installation name. Refreshing a page replaces its classification and metadata. Remove stale pages manually if URLs change or pages disappear. Existing environment-only website roots should be entered as installations.
+
+## Configure inference
+
+Use **Chat → Model settings → Add model**. Choose OpenAI-compatible chat completions or Anthropic-compatible messages, enter the full endpoint and model ID, then set context excerpts, output tokens, temperature and top P. The Anthropic adapter sends temperature when top P is 1 and otherwise sends top P alone. Tests send a synthetic question without workspace documents. Activate and select **Set default** to use the model. Confirm that the service is approved to process workspace data.
+
+Connection credentials are encrypted with AES-256-GCM using a workspace-specific key derived from the server's `APP_KEY`. Keep it stable and private. Keys are never sent back to the browser. Use the dedicated credential field, never URL parameters. Changing an endpoint with a stored credential requires re-entry or clearing. Public endpoints require HTTPS. For trusted internal or local providers, the server operator can set `DESK_TRUSTED_ORIGINS` to comma-separated exact origins. This exception applies across workspaces, so restrict it carefully.
+
+Without an active default the server falls back to `DESK_DEMO_AI_URL`, `DESK_DEMO_AI_MODEL` and `DESK_DEMO_AI_KEY` for demo or the corresponding uppercase workspace prefix with hyphens replaced by underscores. With no configured URL, Deskbook returns local excerpts.
 
 ## API and MCP
 
@@ -59,8 +81,14 @@ Send JSON to the following routes. Pass `Authorization: Bearer <token>` except f
 | POST /api/query | `query`, optional `thread` → answer, source titles, status and thread |
 | POST /api/public/chat | `org`, `query`, optional `thread` for anonymous access |
 | POST /api/documents | `source`, `title`, `body`, `scope`, customer `owner` if applicable |
-| POST /api/sync | `{"source":"Website"}` |
+| POST /api/sync | `{"id":123}` with an active website installation ID |
 | POST /api/rules | `name`, `source`, `role`, `app`, `effect` (allow or deny), optional `contains` |
+| POST /api/simulate | `email`, `app`, `query`, optional `draft` policy |
+| POST /api/rollback | Snapshot `id`, optional optimistic `version` |
+| POST /api/install, /api/test-install | Installation configuration. Use `id` to edit |
+| POST /api/default, /api/pause | Installation `id` |
+| POST /api/directory, /api/remove-entry | `kind` (role or group), `name`, optional `permissions` |
+| POST /api/suspend, /api/revoke, /api/remove-member | `email`, plus boolean `suspended` for suspension |
 | POST /api/remove-rule or /api/remove-document | `id` |
 | POST /api/members | `email`, `role`, `password` |
 | POST /api/tokens | `app` |
@@ -70,9 +98,11 @@ In **Apps**, create an MCP token. Configure a client supporting bearer headers a
 
 ### TypeScript plugins
 
-Import [sdk/index.ts](sdk/index.ts) in a server-side TypeScript project. Admins can mint an ingestion token named `Import/Handbook` and a separate interface token named `Helpdesk`. Ingestion tokens can only write internal documents under their own source. Interface tokens inherit the issuing member's role. Issue tokens per principal and scope rules to the app.
+Import [sdk/index.ts](sdk/index.ts) in a server-side TypeScript project. Activate separate installations named `Handbook` (ingestion) and `Helpdesk` (interface). Issue a token from each installation. Ingestion tokens can only write internal documents under their own source. Interface tokens inherit the issuing member's role. Issue tokens per principal and scope rules to the app.
 
 ```ts
+import { Deskbook } from "./sdk/index"
+
 const importer = new Deskbook(origin, importToken)
 await importer.ingest({
   async *read() {
@@ -97,5 +127,17 @@ node tests/browser.mjs
 ```
 
 The last two commands expect the local demo running on port 8000 with default fixtures. The browser test uses installed Google Chrome through Playwright. Tests add audit entries and temporarily create a rule and document. For separate storage set `DESK_PREVIEW=1` during both seeding and serving to use the `desk_preview` schema.
+
+For full integration coverage, use an isolated local preview. Seed the preview once if it is empty. Run the following in separate terminals with the fixture port free. Tests create sample members, installations and audit entries in preview. The scheduled test uses session-private PostgreSQL tables based on the migrated public schema.
+
+```sh
+DESK_PREVIEW=1 DESK_ADDR=127.0.0.1:8137 DESK_TRUSTED_ORIGINS=http://127.0.0.1:8138 ./serve
+```
+
+```sh
+DESK_TRUSTED_ORIGINS=http://127.0.0.1:8138 cargo test -- --include-ignored
+node tests/workspace.mjs
+node tests/editors.mjs
+```
 
 This is a local first release. Before external deployment, replace demo credentials, add TLS, abuse controls for login and anonymous requests, a token management process, and an audit retention policy. Slack, Confluence, Salesforce and automated alerts are outside the first release.
