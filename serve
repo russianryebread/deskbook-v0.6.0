@@ -1,0 +1,4 @@
+#!/bin/sh
+# API authentication uses Deskbook's PostgreSQL bearer sessions.
+export SESSION_DRIVER=memory CACHE_STORE=memory QUEUE_CONNECTION=sync BROADCAST_CONNECTION=log APP_DEBUG=false
+exec target/debug/deskbook "$@"

@@ -1,0 +1,310 @@
+use laravel::http::{IntoResponse, Response};
+use laravel::{
+    axum::{
+        self, Json,
+        http::{HeaderMap, StatusCode},
+    },
+    prelude::Application,
+};
+use serde_json::{Value as V, json};
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Row};
+use std::{env, sync::OnceLock};
+mod apps;
+mod engine;
+static DB: OnceLock<PgPool> = OnceLock::new();
+fn db() -> &'static PgPool {
+    DB.get().unwrap()
+}
+fn id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+fn digest(s: &str) -> String {
+    hex::encode(Sha256::digest(s))
+}
+fn field<'a>(v: &'a V, k: &str) -> &'a str {
+    v[k].as_str().unwrap_or("").trim()
+}
+#[derive(Debug)]
+struct Error(u16, &'static str);
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        (
+            StatusCode::from_u16(self.0).unwrap(),
+            Json(json!({"error":self.1})),
+        )
+            .into_response()
+    }
+}
+impl From<sqlx::Error> for Error {
+    fn from(e: sqlx::Error) -> Self {
+        eprintln!("Database issue: {e}");
+        Error(500, "Storage unavailable")
+    }
+}
+type Result<T> = std::result::Result<T, Error>;
+const BAD: Error = Error(422, "Check the required fields");
+const AUTH: Error = Error(401, "Sign in with a valid workspace, email and password");
+const DENY: Error = Error(403, "Access denied");
+#[derive(Clone)]
+struct Actor {
+    org: String,
+    email: String,
+    role: String,
+    app: String,
+}
+impl Actor {
+    fn admin(&self) -> bool {
+        self.role == "admin" && self.app == "Deskbook"
+    }
+    async fn token(&self, app: &str) -> Result<String> {
+        let token = id() + &id();
+        sqlx::query("insert into desk_sessions(digest,org,email,app) values($1,$2,$3,$4)")
+            .bind(digest(&token))
+            .bind(&self.org)
+            .bind(&self.email)
+            .bind(app)
+            .execute(db())
+            .await?;
+        Ok(token)
+    }
+}
+fn bearer(h: &HeaderMap) -> Result<&str> {
+    h.get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .ok_or(AUTH)
+}
+async fn actor(h: &HeaderMap) -> Result<Actor> {
+    let (org,email,role,app)=sqlx::query_as("select org,email,role,app from desk_sessions join desk_members using(org,email) where digest=$1 and expires>now()").bind(digest(bearer(h)?)).fetch_optional(db()).await?.ok_or(AUTH)?;
+    Ok(Actor {
+        org,
+        email,
+        role,
+        app,
+    })
+}
+async fn login(Json(v): Json<V>) -> Result<Json<V>> {
+    let org = field(&v, "org").to_lowercase();
+    let email = field(&v, "email").to_lowercase();
+    let (role, hash): (String, String) =
+        sqlx::query_as("select role,secret from desk_members where org=$1 and email=$2")
+            .bind(&org)
+            .bind(&email)
+            .fetch_optional(db())
+            .await?
+            .ok_or(AUTH)?;
+    let password = v["password"].as_str().unwrap_or_default().to_string();
+    if !tokio::task::spawn_blocking(move || bcrypt::verify(password, &hash).unwrap_or(false))
+        .await
+        .unwrap_or(false)
+    {
+        return Err(AUTH);
+    }
+    let a = Actor {
+        org,
+        email,
+        role,
+        app: "Deskbook".into(),
+    };
+    Ok(Json(json!({"token":a.token("Deskbook").await?})))
+}
+async fn state(h: HeaderMap) -> Result<Json<V>> {
+    let a = actor(&h).await?;
+    let mut data = json!({"org":a.org,"email":a.email,"role":a.role,"app":a.app,"model":apps::provider(&a.org)});
+    let events:Vec<V>=sqlx::query_scalar("select (case when $2 then detail else detail - 'steps' - 'context' end) || jsonb_build_object('id',id,'actor',actor,'date',created) from desk_events where org=$1 and ($2 or (actor=$3 and $4='Deskbook')) order by id desc limit 500").bind(&a.org).bind(a.admin()|| (a.app=="Deskbook"&&a.role=="analyst")).bind(&a.email).bind(&a.app).fetch_all(db()).await?;
+    data["events"] = json!(events);
+    if a.admin() {
+        let docs: Vec<V> = sqlx::query_scalar(
+            "select to_jsonb(d)-'org'-'search' from desk_docs d where org=$1 order by id desc",
+        )
+        .bind(&a.org)
+        .fetch_all(db())
+        .await?;
+        data["docs"] = json!(docs);
+        data["rules"] = json!(engine::rules(&a.org).await?);
+        data["connections"] = apps::connections(&a.org);
+        let members: Vec<V> = sqlx::query_scalar(
+            "select jsonb_build_object('email',email,'role',role) from desk_members where org=$1",
+        )
+        .bind(&a.org)
+        .fetch_all(db())
+        .await?;
+        data["members"] = json!(members);
+    }
+    Ok(Json(data))
+}
+async fn save_doc(org: &str, v: &V) -> Result<()> {
+    let (source, title, body, scope, owner) = (
+        field(v, "source"),
+        field(v, "title"),
+        field(v, "body"),
+        field(v, "scope"),
+        field(v, "owner"),
+    );
+    if source.is_empty()
+        || title.is_empty()
+        || body.is_empty()
+        || title.len() > 500
+        || source.len() > 100
+        || !matches!(scope, "internal" | "public" | "customer")
+        || (scope == "customer" && owner.is_empty())
+    {
+        return Err(BAD);
+    }
+    sqlx::query("insert into desk_docs(org,source,title,body,scope,owner) values($1,$2,$3,$4,$5,$6) on conflict(org,source,title) do update set body=excluded.body,scope=excluded.scope,owner=excluded.owner").bind(org).bind(source).bind(title).bind(body).bind(scope).bind(owner.to_lowercase()).execute(db()).await?;
+    Ok(())
+}
+async fn change(
+    h: HeaderMap,
+    axum::extract::Path(action): axum::extract::Path<String>,
+    Json(v): Json<V>,
+) -> Result<Json<V>> {
+    let a = actor(&h).await?;
+    let key = v["id"].as_i64().unwrap_or(0);
+    match action.as_str() {
+        "logout" => {
+            sqlx::query("delete from desk_sessions where digest=$1")
+                .bind(digest(bearer(&h)?))
+                .execute(db())
+                .await?;
+        }
+        "query" => return Ok(Json(engine::ask(&a, &v).await?)),
+        "tokens" if a.app == "Deskbook" => {
+            let app = field(&v, "app");
+            if app.is_empty() || app == "Deskbook" || app.len() > 80 {
+                return Err(BAD);
+            }
+            return Ok(Json(json!({"token":a.token(app).await?})));
+        }
+        "documents" if a.admin() || (a.role == "admin" && a.app.starts_with("Import/")) => {
+            let mut doc = v;
+            if !a.admin() {
+                doc["source"] = json!(a.app);
+                doc["scope"] = json!("internal")
+            }
+            save_doc(&a.org, &doc).await?
+        }
+        _ if !a.admin() => return Err(DENY),
+        "sync" => return Ok(Json(apps::sync(&a.org, &v).await?)),
+        "rules" => engine::add_rule(&a.org, v).await?,
+        "remove-rule" => {
+            sqlx::query("delete from desk_rules where org=$1 and id=$2")
+                .bind(a.org)
+                .bind(key)
+                .execute(db())
+                .await?;
+        }
+        "remove-document" => {
+            sqlx::query("delete from desk_docs where org=$1 and id=$2")
+                .bind(a.org)
+                .bind(key)
+                .execute(db())
+                .await?;
+        }
+        "members" => {
+            member(
+                &a.org,
+                field(&v, "email"),
+                field(&v, "role"),
+                field(&v, "password"),
+            )
+            .await?
+        }
+        _ => return Err(BAD),
+    }
+    Ok(Json(json!({"ok":true})))
+}
+async fn member(org: &str, email: &str, role: &str, password: &str) -> Result<()> {
+    if org.is_empty()
+        || !email.contains('@')
+        || !matches!(
+            role,
+            "admin" | "employee" | "customer" | "analyst" | "executive"
+        )
+        || !(10..=72).contains(&password.len())
+    {
+        return Err(BAD);
+    }
+    let p = password.to_owned();
+    let hash = tokio::task::spawn_blocking(move || bcrypt::hash(p, 12))
+        .await
+        .map_err(|_| BAD)?
+        .map_err(|_| BAD)?;
+    let result = sqlx::query("insert into desk_members values($1,$2,$3,$4) on conflict do nothing")
+        .bind(org)
+        .bind(email.to_lowercase())
+        .bind(role)
+        .bind(hash)
+        .execute(db())
+        .await?;
+    if result.rows_affected() == 0 {
+        return Err(Error(409, "Member already exists"));
+    }
+    Ok(())
+}
+#[tokio::main]
+async fn main() {
+    dotenvy::dotenv().ok();
+    let mut options = env::var("DATABASE_URL")
+        .unwrap()
+        .parse::<sqlx::postgres::PgConnectOptions>()
+        .unwrap();
+    if env::var("DESK_PREVIEW").is_ok() {
+        assert_eq!(env::var("APP_ENV").as_deref(), Ok("local"));
+        let pool = PgPool::connect_with(options.clone()).await.unwrap();
+        sqlx::query("create schema if not exists desk_preview")
+            .execute(&pool)
+            .await
+            .unwrap();
+        options = options.options([("search_path", "desk_preview")]);
+    }
+    let pool = PgPool::connect_with(options).await.unwrap();
+    DB.set(pool).unwrap();
+    sqlx::raw_sql(include_str!("../schema.sql"))
+        .execute(db())
+        .await
+        .unwrap();
+    match env::args().nth(1).as_deref() {
+        Some("seed") => return engine::seed().await.unwrap(),
+        Some("create") => {
+            return member(
+                &env::var("ORG").unwrap().to_lowercase(),
+                &env::var("EMAIL").unwrap(),
+                "admin",
+                &env::var("PASSWORD").unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+        _ => (),
+    }
+    let app = Application::configure()
+        .with_routing(|r, _| {
+            r.api(|router| {
+                router.post("/login", login);
+                router.get("/state", state);
+                router.post("/mcp", apps::mcp);
+                router.post("/slack/events", apps::slack);
+                router.post("/public/chat", apps::public);
+                router.post("/{action}", change);
+            });
+        })
+        .create();
+    app.boot().await.unwrap();
+    let router = axum::Router::new()
+        .nest_service(
+            "/assets",
+            tower_http::services::ServeDir::new("public/build/assets"),
+        )
+        .route_service(
+            "/",
+            tower_http::services::ServeFile::new("public/build/index.html"),
+        )
+        .fallback_service(app.into_router());
+    let addr = env::var("DESK_ADDR").unwrap_or("127.0.0.1:8000".into());
+    println!("Deskbook at http://{addr}");
+    axum::serve(tokio::net::TcpListener::bind(addr).await.unwrap(), router)
+        .await
+        .unwrap();
+}
