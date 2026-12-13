@@ -16,3 +16,11 @@
 - Introduced a Laravel Rust and PostgreSQL workspace with tenant-scoped access, Markdown and website ingestion, full-text retrieval and default-deny governance.
 - Added chat, public queries, MCP, REST endpoints, a TypeScript SDK and trace history.
 - Added the shadcn/ui workspace using preset b5ptVdv1Wq, local demo accounts and fixtures, dashboard metrics and browser and API tests.
+
+## 2026-12-12 · Knowledge browser, import filters and OpenRouter
+
+- Moved model administration from Chat to admin-only Settings. Added a searchable OpenRouter catalog with editable model IDs that survive refreshes and catalog outages.
+- Added stable workspace-unique slugs and top-level Knowledge groups for ingestion apps. Existing installations and documents are grouped at startup.
+- Added ordered page, heading, CSS class, common PII, literal replacement and regex filters with a sample preview. Changes apply on the next import or sync.
+- Added manual group trees, breadcrumbs, multi-selection, rename, duplicate, move, delete, and drag-and-drop. Managed groups reject drops. Copying from one requires an independent snapshot confirmation.
+- Added group tags, categories and governance conditions for Knowledge groups and descendants. Snapshots retain attribution and must pass the source and destination checks.

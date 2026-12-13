@@ -14,7 +14,7 @@ cargo build --locked
 ./serve
 ```
 
-Run the seed command **once** on a fresh development database. It creates workspace `demo`, the accounts from [LOGIN.md](LOGIN.md), five documents, sample grants, and sample conversations. The credentials are public test fixtures. Existing installations upgrade additively at server startup. Do not reseed. Keep the seeded server on loopback. To restart an existing workspace run only `./serve`. The wrapper uses in-memory Laravel middleware settings and stores Deskbook session hashes in PostgreSQL.
+Run the seed command **once** on a fresh development database. It creates workspace `demo`, the accounts from [LOGIN.md](LOGIN.md), five documents, sample grants, and sample conversations. The credentials are public test fixtures. The schema migration runs at startup, assigns existing pages stable keys and backfills their group links. Do not reseed. Keep the seeded server on loopback. To restart an existing workspace run only `./serve`. The wrapper uses in-memory Laravel middleware settings and stores Deskbook session hashes in PostgreSQL.
 
 Open [Deskbook](http://127.0.0.1:8000). To add a separate workspace, supply `ORG`, `EMAIL`, and `PASSWORD` through your shell environment and run `./serve create`. Use lowercase workspace slugs with letters, digits and hyphens. Passwords must be 10–72 bytes. A new workspace has no grants.
 
@@ -51,7 +51,7 @@ Admins can define roles and groups in **Members**. Add people to groups in the m
 | governance | Manage policies and simulate access |
 | reports | Workspace aggregates |
 | traces | Full conversations and decision records |
-| apps | Manage external connections, including where authorized context is sent |
+| apps | Manage ingestion and interface installations. Model administration is reserved for workspace admins. |
 | members | Manage customer accounts. Admins manage staff, roles and groups |
 
 ## Install apps and websites
@@ -60,11 +60,37 @@ Use **Apps → Create app**. Choose ingestion (Website, Markdown or Custom) or i
 
 For each website, enter a root URL, a schedule in hours (default 24), and page, link and depth limits. Depth zero fetches only the root. Use one wildcard pattern per line against the path or full URL. Exclusions prevent fetching. Includes filter indexed pages and permit traversal through intermediate pages. The crawler stays within the root path and origin, skips redirects, reads static HTML and limits each response to 2 MB. A job has a 30-minute timeout and a 64 MB text budget. Only sync sites you have permission to process.
 
-Activate, then select **Sync now** for immediate indexing. The server checks every 30 seconds for due sites. Each run advances the next due time and acquires a database lease. Keep the server running for recurring syncs. Open installation history to review the latest 40 activities and page errors. Website content is indexed as internal under the installation name. Refreshing a page replaces its classification and metadata. Remove stale pages manually if URLs change or pages disappear. Existing environment-only website roots should be entered as installations.
+Activate, then select **Sync now** for immediate indexing. The server checks every 30 seconds for due sites. Each run advances the next due time and acquires a database lease. Keep the server running for recurring syncs. Open installation history to review the latest 40 activities and page errors. Website content is indexed as internal under the installation name. Refreshing a page replaces its classification and metadata. Use URL exclusions or page filters to remove stale pages on the next sync. A missing or unreachable page alone does not delete indexed content. Existing environment-only website roots should be entered as installations.
+
+## Organize Knowledge
+
+Ingestion apps own top-level groups, each with a stable `#/knowledge/<slug>` link. Choose a unique lowercase slug when creating an import or let Deskbook generate it. Interface apps and models do not create groups. Markdown files and SDK uploads use the installation as the source. For manual Markdown, choose a destination in the import dialog.
+
+Use **New group** to create a top-level or nested manual group. Expand a branch in the tree or use the breadcrumbs. Select pages and groups with checkboxes or Ctrl/Cmd-click. Shift-click selects a range. The selection toolbar offers rename, duplicate, move, and delete. Deleting a manual group removes its descendants. Markdown is the built-in upload destination and cannot be deleted.
+
+- Dragging between manual groups moves the selection. Dropping into any app group is prohibited.
+- App-managed pages and groups can be copied into manual groups after confirmation. The original stays in place. Copies are independent, read-only snapshots with source attribution. Later imports, filters and syncs do not rewrite them. Remove copies separately if required.
+- Retrieval checks the snapshot destination and its original document and group restrictions. Both must permit a response. Copying cannot bypass a source denial. Existing audit records are retained.
+- **Group details** edits tags and a category. In **Governance**, add a condition for a Knowledge group (includes all descendants), a Knowledge tag, or a category. Tags and category match the page's containing group. Member groups are separate identity conditions. Changes to organizational tags or placement can affect access, so grant Knowledge management carefully.
+
+## Filter imports
+
+In an ingestion installation, open **Filters**. Add rules and reorder them with the arrows. Use **Preview filters** to inspect sample text or HTML before activation. Website class removal strips the element, descendants and links before text extraction. Other filters run in list order.
+
+- Exclude a page by matching its title, URL or content. Choose contains, exact, wildcard or regex.
+- Remove headings by level or text. Optionally remove the entire section through the next equal or higher heading.
+- Redact common email, phone, US SSN, card-like and IPv4 patterns. Pattern matching can miss sensitive information or mask unrelated text. Check results before granting access.
+- Replace literal text or Rust regex matches. Replacement strings are literal. Leave the replacement empty to remove matches.
+
+Changes apply on the next import or sync. Page exclusions can remove existing pages from that installation. HTML class removal requires refetching the HTML. Text removed by an earlier filter can only be recovered by importing the original again. Keep copies of source files if needed.
 
 ## Configure inference
 
-Use **Chat → Model settings → Add model**. Choose OpenAI-compatible chat completions or Anthropic-compatible messages, enter the full endpoint and model ID, then set context excerpts, output tokens, temperature and top P. The Anthropic adapter sends temperature when top P is 1 and otherwise sends top P alone. Tests send a synthetic question without workspace documents. Activate and select **Set default** to use the model. Confirm that the service is approved to process workspace data.
+Only workspace admins can use **Settings → Chat models → Add model**. The Apps capability alone does not allow model settings, testing, activation, defaults or catalog access. Choose OpenAI-compatible chat completions, Anthropic-compatible messages, or OpenRouter. Configure the model ID, context excerpts, output tokens, temperature and top P.
+
+OpenRouter uses a fixed chat completions endpoint. Deskbook loads the [public models catalog](https://openrouter.ai/docs/api/api-reference/models/list-all-models-and-their-properties) through the server. Search by provider, name or model ID. Select a suggestion or enter any model ID. Refresh preserves what you typed. Save a draft even if the catalog is unavailable. Activating a model still requires a successful inference test.
+
+The Anthropic adapter sends temperature when top P is 1 and otherwise sends top P alone. Tests send a synthetic question without workspace documents. Activate and select **Set default** to use the model. Confirm that the service is approved to process workspace data.
 
 Connection credentials are encrypted with AES-256-GCM using a workspace-specific key derived from the server's `APP_KEY`. Keep it stable and private. Keys are never sent back to the browser. Use the dedicated credential field, never URL parameters. Changing an endpoint with a stored credential requires re-entry or clearing. Public endpoints require HTTPS. For trusted internal or local providers, the server operator can set `DESK_TRUSTED_ORIGINS` to comma-separated exact origins. This exception applies across workspaces, so restrict it carefully.
 
@@ -81,6 +107,10 @@ Send JSON to the following routes. Pass `Authorization: Bearer <token>` except f
 | POST /api/query | `query`, optional `thread` → answer, source titles, status and thread |
 | POST /api/public/chat | `org`, `query`, optional `thread` for anonymous access |
 | POST /api/documents | `source`, `title`, `body`, `scope`, customer `owner` if applicable |
+| POST /api/organize | `operation` (create, rename, transfer, duplicate, delete), `folders` (slugs), `pages` (IDs), optional `name`, `target` and `snapshot` confirmation |
+| POST /api/knowledge-group | `slug`, `category` and `tags` |
+| POST /api/filter-preview | `filters`, `html` and `sample` with title, body and optional metadata |
+| POST /api/openrouter-models | Empty object returns catalog suggestions to admins |
 | POST /api/sync | `{"id":123}` with an active website installation ID |
 | POST /api/rules | `name`, `source`, `role`, `app`, `effect` (allow or deny), optional `contains` |
 | POST /api/simulate | `email`, `app`, `query`, optional `draft` policy |
@@ -137,7 +167,11 @@ DESK_PREVIEW=1 DESK_ADDR=127.0.0.1:8137 DESK_TRUSTED_ORIGINS=http://127.0.0.1:81
 ```sh
 DESK_TRUSTED_ORIGINS=http://127.0.0.1:8138 cargo test -- --include-ignored
 node tests/workspace.mjs
+node tests/knowledge.mjs
 node tests/editors.mjs
+node tests/explorer.mjs
+# Live public catalog only, followed by simulated failure and empty results
+node tests/catalog.mjs
 ```
 
 This is a local first release. Before external deployment, replace demo credentials, add TLS, abuse controls for login and anonymous requests, a token management process, and an audit retention policy. Slack, Confluence, Salesforce and automated alerts are outside the first release.
