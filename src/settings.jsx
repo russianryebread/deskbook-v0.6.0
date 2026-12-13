@@ -1208,6 +1208,21 @@ export function Apps({ data, open, run, busy, models = false }) {
               Built-in MCP token
             </Btn>
           )}
+          {data.role === "admin" && (
+            <Btn
+              onClick={() => {
+                if (
+                  window.confirm(
+                    "This admin MCP token can read workspace traces and publish governance rules. Create it?",
+                  )
+                ) {
+                  run("tokens", { app: "MCP", admin: true });
+                }
+              }}
+            >
+              Admin MCP token
+            </Btn>
+          )}
           {data.installs && (
             <Btn
               onClick={() =>

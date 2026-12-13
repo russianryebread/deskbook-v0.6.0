@@ -121,12 +121,22 @@ Send JSON to the following routes. Pass `Authorization: Bearer <token>` except f
 | POST /api/suspend, /api/revoke, /api/remove-member | `email`, plus boolean `suspended` for suspension |
 | POST /api/remove-rule or /api/remove-document | `id` |
 | POST /api/members | `email`, `role`, `password` |
-| POST /api/tokens | `app` |
+| POST /api/tokens | `app`, optionally `admin: true` for workspace administrators issuing a dedicated MCP admin token |
+| POST /api/trace | Event `id` in the authenticated workspace. Requires trace access. |
 | POST /api/logout | Empty object revokes the submitted bearer token |
 
-In **Apps**, create an MCP token. Configure a client supporting bearer headers and JSON over HTTP with `http://127.0.0.1:8000/api/mcp`. The endpoint supports initialization, ping, tool listing and the `ask` tool with `query` and optional `thread`. Workspace administrators can issue a separate admin MCP token to access `admin_traces` (the latest 100 query summaries, or a full trace by ID), `admin_rules` (current rules and version), `admin_simulate` (preview a query for a member and app, optionally with a draft), and `admin_publish_rule` (create or update a rule). Publishing requires the current version from `admin_rules`, or 0 when no versions exist; a stale version is rejected. Admin tokens work only at the MCP endpoint, and MCP admin access follows the issuing member's current admin role, so protect administrator tokens as you would their account. Traces can include sensitive historical context. The endpoint does not implement OAuth or SSE.
+### Trace links and MCP administration
 
-For a durable link to an older trace, `POST /api/trace` with `{"id":123}` returns the full event within the authenticated workspace. This requires the traces capability.
+Open `#/traces/123` to select request 123 or `#/traces/123/details` to inspect its decision path. Links work beyond the latest 500 requests. Recipients must sign in to the same workspace and have trace access.
+
+Connect a JSON-over-HTTP MCP client to `http://127.0.0.1:8000/api/mcp` with a bearer token from **Apps**. The server supports initialization, ping and tool discovery. It does not implement OAuth or SSE. **Built-in MCP token** exposes `ask` with a required `query` and optional `thread`.
+
+Workspace administrators can choose **Admin MCP token** for a separate set of tools. This credential can read sensitive historical context and change live rules. The server rechecks the issuing member’s admin role on each request. Revoke the token with `POST /api/logout` using its bearer header and an empty JSON object.
+
+1. Call `admin_traces` for the latest 100 summaries. Pass the numeric `id` to inspect one request’s candidates, retrieval decisions and context.
+2. Call `admin_rules` for the current rules and their shared `version`.
+3. Call `admin_simulate` with the original `email`, `app` and `query`. Repeat with a proposed rule in `draft` and compare sources. Include the rule’s `id` when testing an edit. Simulation uses current knowledge and permissions.
+4. To publish, send the complete draft fields and `version` at the top level of `admin_publish_rule`. Omit `id` only for a new rule. If the version has changed, fetch the rules again and review the proposed change against them.
 
 ### TypeScript plugins
 
@@ -156,9 +166,11 @@ npm test
 npm run build
 node tests/smoke.mjs
 node tests/browser.mjs
+node tests/routes.mjs
+node tests/admin-mcp.mjs
 ```
 
-The last two commands expect the local demo running on port 8000 with default fixtures. The browser test uses installed Google Chrome through Playwright. Tests add audit entries and temporarily create a rule and document. For separate storage set `DESK_PREVIEW=1` during both seeding and serving to use the `desk_preview` schema.
+The last four commands expect the local demo running on port 8000 with default fixtures. The browser test uses installed Google Chrome through Playwright. Tests add audit entries and temporarily create a rule and document. For separate storage set `DESK_PREVIEW=1` during both seeding and serving to use the `desk_preview` schema.
 
 For full integration coverage, use an isolated local preview. Seed the preview once if it is empty. Run the following in separate terminals with the fixture port free. Tests create sample members, installations and audit entries in preview. The scheduled test uses session-private PostgreSQL tables based on the migrated public schema.
 
