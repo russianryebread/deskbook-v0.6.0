@@ -48,6 +48,7 @@ const nav = {
   Governance: IconShieldLock,
   Apps: IconPlug,
   Members: IconUsers,
+  Settings: IconSettings,
 };
 
 const form = (e) => Object.fromEntries(new FormData(e.currentTarget));
@@ -685,7 +686,9 @@ function App() {
   const visible = Object.keys(nav).filter((p) =>
     p === "Overview"
       ? audit || can("reports")
-      : p === "Apps" || can(p.toLowerCase()),
+      : p === "Settings"
+        ? role === "admin"
+        : p === "Apps" || can(p.toLowerCase()),
   );
   const match = (x) => x.toLowerCase().includes(filter.toLowerCase());
   const log = events.filter(
@@ -780,6 +783,8 @@ function App() {
                     Chat: "Ask a question using your permitted sources.",
                     Apps: "Connect knowledge sources and interfaces.",
                     Members: "Manage access to this workspace.",
+                    Settings:
+                      "Manage chat providers and choose the default model.",
                   }[page]
                 }
               </p>
@@ -880,18 +885,12 @@ function App() {
               }}
             />
           )}
-          {(page === "Chat" || (page === "Apps" && !can("chat"))) &&
-            can("apps") && (
-              <details className="panel">
-                <summary>
-                  <IconSettings className="inline mr-2" size={18} />
-                  Model settings
-                </summary>
-                <div className="stack mt-5">
-                  <Apps models {...{ data, open, run, busy }} />
-                </div>
-              </details>
-            )}
+          {page === "Settings" && role === "admin" && (
+            <>
+              <h2>Chat models</h2>
+              <Apps models {...{ data, open, run, busy }} />
+            </>
+          )}
           {page === "Chat" && (
             <div className="stack max-w-3xl w-full mx-auto">
               <div className="line">
@@ -915,7 +914,6 @@ function App() {
                     </option>
                   ))}
                 </select>
-                <p className="ml-auto">{data.model}</p>
               </div>
               {!thread && (
                 <div className="text-center py-16">

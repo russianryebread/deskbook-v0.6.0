@@ -688,7 +688,7 @@ function Person({ item, set, data }) {
 const templates = {
   ingestion: ["Website", "Markdown", "Custom"],
   interface: ["Chat", "MCP", "Custom"],
-  model: ["OpenAI", "Anthropic"],
+  model: ["OpenAI", "Anthropic", "OpenRouter"],
 };
 const icons = {
   Website: IconWorld,
@@ -697,8 +697,69 @@ const icons = {
   MCP: IconCode,
   Custom: IconCode,
   OpenAI: IconRobot,
+  OpenRouter: IconRobot,
   Anthropic: IconRobot,
 };
+function OpenRouterModels({ api, item, set }) {
+  const [models, setModels] = useState(null),
+    [error, fail] = useState(""),
+    [retry, refresh] = useState(0),
+    [q, search] = useState("");
+  React.useEffect(() => {
+    let live = true;
+    fail("");
+    api("openrouter-models", {})
+      .then((r) => {
+        if (live) setModels(r.models);
+      })
+      .catch(() => {
+        if (live) fail("Could not load the OpenRouter catalog.");
+      });
+    return () => {
+      live = false;
+    };
+  }, [retry]);
+  const items =
+    models?.filter(
+      (m) =>
+        m.id === item.model ||
+        [m.name, m.id].join(" ").toLowerCase().includes(q.toLowerCase()),
+    ) || [];
+  return (
+    <div className="stack">
+      <Line>
+        <b>OpenRouter catalog</b>
+        <p>
+          {error || (models ? models.length + " models" : "Loading models…")}
+        </p>
+        <Btn className="ml-auto" onClick={() => refresh(retry + 1)}>
+          Refresh models
+        </Btn>
+      </Line>
+      {models && (
+        <Input
+          type="search"
+          placeholder="Filter by provider or model"
+          value={q}
+          onChange={(e) => search(e.target.value)}
+        />
+      )}
+      <Pick
+        label="Model"
+        required
+        name="model"
+        value={item.model}
+        set={(model) => set({ ...item, model })}
+        list={[
+          ...(item.model && !items.some((m) => m.id === item.model)
+            ? [item.model]
+            : []),
+          ...items.map((m) => [m.id, m.name ? m.name + " · " + m.id : m.id]),
+        ]}
+      />
+    </div>
+  );
+}
 function Wizard({ item, set, data, api, submit, busy }) {
   const model = item.kind === "model",
     site = item.template === "Website",
@@ -775,18 +836,21 @@ function Wizard({ item, set, data, api, submit, busy }) {
                       set({
                         ...item,
                         template: t,
+                        model: "",
                         key: "",
                         url: model
-                          ? t === "OpenAI"
-                            ? "https://api.openai.com/v1/chat/completions"
-                            : "https://api.anthropic.com/v1/messages"
+                          ? t === "OpenRouter"
+                            ? "https://openrouter.ai/api/v1/chat/completions"
+                            : t === "OpenAI"
+                              ? "https://api.openai.com/v1/chat/completions"
+                              : "https://api.anthropic.com/v1/messages"
                           : "",
                       });
                   }}
                 >
                   <Icon />
                   {t}
-                  {model ? " compatible" : ""}
+                  {model && t !== "OpenRouter" ? " compatible" : ""}
                 </Button>
               );
             })}
@@ -810,7 +874,12 @@ function Wizard({ item, set, data, api, submit, busy }) {
                   : site
                     ? "Website URL"
                     : "Health check URL (optional)",
-                { type: "url", required: !custom, placeholder: "https://…" },
+                {
+                  type: "url",
+                  readOnly: item.template === "OpenRouter",
+                  required: !custom,
+                  placeholder: "https://…",
+                },
               )}
               {input(
                 "key",
@@ -853,7 +922,12 @@ function Wizard({ item, set, data, api, submit, busy }) {
               </code>
             </div>
           )}
-          {model && input("model", "Model ID", { required: true })}
+          {model &&
+            (item.template === "OpenRouter" ? (
+              <OpenRouterModels {...{ api, item, set }} />
+            ) : (
+              input("model", "Model ID", { required: true })
+            ))}
           {site && (
             <>
               <div className="pair">

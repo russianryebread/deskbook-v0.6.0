@@ -125,16 +125,19 @@ async fn login(Json(v): Json<V>) -> Result<Json<V>> {
 }
 async fn state(h: HeaderMap) -> Result<Json<V>> {
     let a = actor(&h).await?;
-    let mut data = json!({"org":a.org,"email":a.email,"role":a.role,"app":a.app,"model":apps::provider(&a.org)});
+    let mut data = json!({"org":a.org,"email":a.email,"role":a.role,"app":a.app});
     data["permissions"] = json!(a.access.permissions);
-    if let Some(model) = sqlx::query_scalar::<_, V>(
-        "select config from desk_installations where org=$1 and active and is_default",
-    )
-    .bind(&a.org)
-    .fetch_optional(db())
-    .await?
-    {
-        data["model"] = model["model"].clone()
+    if a.admin() {
+        data["model"] = json!(apps::provider(&a.org));
+        if let Some(model) = sqlx::query_scalar::<_, V>(
+            "select config from desk_installations where org=$1 and active and is_default",
+        )
+        .bind(&a.org)
+        .fetch_optional(db())
+        .await?
+        {
+            data["model"] = model["model"].clone()
+        }
     }
     let events:Vec<V>=sqlx::query_scalar("select (case when $2 then detail else (detail - 'steps' - 'context') || (case when detail->>'status'='Blocked' then jsonb_build_object('status','No matches') else '{}'::jsonb end) end) || jsonb_build_object('id',id,'actor',actor,'date',created) from desk_events where org=$1 and ($2 or (actor=$3 and $4='Deskbook' and created >= (select history_start from desk_members where org=$1 and email=$3))) order by id desc limit 500").bind(&a.org).bind(a.can("traces")).bind(&a.email).bind(&a.app).fetch_all(db()).await?;
     data["events"] = json!(events);
@@ -156,7 +159,7 @@ async fn state(h: HeaderMap) -> Result<Json<V>> {
         directory::list(&a.org, &mut data, a.can("members")).await?
     }
     if a.can("apps") {
-        data["installs"] = json!(install::list(&a.org).await?)
+        data["installs"] = json!(install::list(&a.org, a.admin()).await?)
     }
     if a.app == "Deskbook" {
         data["available"]=json!(install::configs(&a.org).await?.iter().filter(|c|install::allowed(c,&a.role)||a.can("governance")).map(|c|json!({"eligible":install::allowed(c,&a.role),"name":c["name"],"kind":c["kind"],"template":c["template"],"active":c["active"]})).collect::<Vec<_>>())
@@ -203,6 +206,7 @@ async fn change(
     let a = actor(&h).await?;
     let key = v["id"].as_i64().unwrap_or(0);
     match action.as_str() {
+        "openrouter-models" if a.admin() => return Ok(Json(install::catalog().await?)),
         "logout" => {
             sqlx::query("delete from desk_sessions where digest=$1")
                 .bind(digest(bearer(&h)?))

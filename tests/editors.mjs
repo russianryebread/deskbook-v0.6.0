@@ -101,7 +101,8 @@ try {
   await btn("Sync now");
   await page.getByText("1 page indexed", { exact: true }).first().waitFor();
   await btn("Chat");
-  await page.getByText("Model settings").click();
+  assert.equal(await page.getByText("Model settings").count(), 0);
+  await btn("Settings");
   await btn("Add model");
   await click("Anthropic compatible");
   await field("Installation name", "Model " + stamp);

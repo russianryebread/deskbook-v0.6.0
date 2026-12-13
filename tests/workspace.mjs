@@ -69,6 +69,32 @@ try {
     (await api("login", { org: "demo", email, password })).token;
   const user = await sign();
   await api("query", { query: "PTO" }, user, 403);
+  await api("directory", { kind: "role", name: role, permissions: ["apps"] });
+  const privateModel = await api("install", {
+    kind: "model",
+    name: "Private" + stamp,
+    template: "OpenRouter",
+    model: "test",
+    temperature: 0.5,
+    topP: 1,
+    context: 4,
+    tokens: 512,
+    active: false,
+  });
+  const restricted = await api("state", null, user);
+  assert(!restricted.installs.some((i) => i.kind === "model"));
+  assert(!restricted.model);
+  for (const action of [
+    "default",
+    "pause",
+    "install",
+    "test-install",
+    "openrouter-models",
+  ]) {
+    await api(action, privateModel, user, 403);
+  }
+  await api("install", { kind: "model" }, user, 403);
+
   await api("directory", {
     kind: "role",
     name: role,

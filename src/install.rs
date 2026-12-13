@@ -99,8 +99,8 @@ pub async fn connection(url: &Url) -> Result<Client> {
         .build()
         .map_err(|_| FAIL)
 }
-pub async fn list(org: &str) -> Result<Vec<V>> {
-    Ok(sqlx::query_scalar("select i.config||jsonb_build_object('id',i.id,'active',active,'default',is_default,'hasKey',credential<>'','next',next_run,'running',coalesce(lease>now(),false),'history', (select coalesce(jsonb_agg(r.entry),'[]') from (select detail||jsonb_build_object('date',created) entry from desk_runs where org=i.org and installation=i.id order by id desc limit 40) r)) from desk_installations i where i.org=$1 order by id desc").bind(org).fetch_all(db()).await?)
+pub async fn list(org: &str, admin: bool) -> Result<Vec<V>> {
+    Ok(sqlx::query_scalar("select i.config||jsonb_build_object('id',i.id,'active',active,'default',is_default,'hasKey',credential<>'','next',next_run,'running',coalesce(lease>now(),false),'history', (select coalesce(jsonb_agg(r.entry),'[]') from (select detail||jsonb_build_object('date',created) entry from desk_runs where org=i.org and installation=i.id order by id desc limit 40) r)) from desk_installations i where i.org=$1 and ($2 or i.kind<>'model') order by id desc").bind(org).bind(admin).fetch_all(db()).await?)
 }
 pub async fn log(org: &str, key: i64, detail: V) -> Result<()> {
     sqlx::query("insert into desk_runs(org,installation,detail) values($1,$2,$3)")
@@ -217,7 +217,10 @@ fn clean(v: &V) -> Result<V> {
     }
     let int = |k: &str, l: i64, h: i64| v[k].as_i64().is_some_and(|n| (l..=h).contains(&n));
     match (field(v, "kind"), field(v, "template")) {
-        ("model", "OpenAI" | "Anthropic") => {
+        ("model", "OpenAI" | "Anthropic" | "OpenRouter") => {
+            if c["template"] == "OpenRouter" {
+                c["url"] = json!("https://openrouter.ai/api/v1/chat/completions");
+            }
             if field(v, "model").is_empty()
                 || !int("tokens", 1, 128000)
                 || !int("context", 1, 32)
@@ -296,6 +299,9 @@ async fn probe(c: &V, key: &str) -> Result<String> {
 pub async fn manage(a: &Actor, action: &str, v: &V) -> Result<V> {
     let org = &a.org;
     let key = v["id"].as_i64().unwrap_or(0);
+    if !a.admin() && (action == "default" || field(v, "kind") == "model") {
+        return Err(DENY);
+    }
     if action == "sync" {
         return sync(org, key, false).await;
     }
@@ -305,6 +311,13 @@ pub async fn manage(a: &Actor, action: &str, v: &V) -> Result<V> {
             .bind(key)
             .fetch_optional(db())
             .await?;
+    if !a.admin()
+        && old
+            .as_ref()
+            .is_some_and(|(config, _)| field(config, "kind") == "model")
+    {
+        return Err(DENY);
+    }
     if key != 0 && old.is_none() {
         return Err(DENY);
     }
@@ -526,4 +539,31 @@ mod tests {
         assert_eq!(org, "first");
         task.abort();
     }
+}
+
+pub async fn catalog() -> Result<V> {
+    let url = Url::parse("https://openrouter.ai/api/v1/models").unwrap();
+    let payload: V = connection(&url)
+        .await?
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| FAIL)?
+        .error_for_status()
+        .map_err(|_| FAIL)?
+        .json()
+        .await
+        .map_err(|_| FAIL)?;
+    let mut models = payload["data"]
+        .as_array()
+        .ok_or(FAIL)?
+        .iter()
+        .filter(|m| !field(m, "id").is_empty())
+        .map(|m| json!({"id":m["id"],"name":m["name"]}))
+        .collect::<Vec<_>>();
+    models.sort_by_cached_key(|m| field(m, "id").to_lowercase());
+    if models.is_empty() {
+        return Err(FAIL);
+    }
+    Ok(json!({"models":models}))
 }
