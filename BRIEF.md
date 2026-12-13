@@ -8,7 +8,7 @@ Deskbook a multi-tenant data governance and visibility platform. Its purpose is 
 - Laravel Rust (laravel.com/rust/docs)
 - PostgreSQL
 - RAG
-- TailwindCSS / Catalyst (https://catalyst.tailwindui.com/docs)
+- TailwindCSS / ShadCDN UI (https://ui.shadcn.com/create?preset=b5ptVdv1Wq)
 - This is a platform: A small core, supporting a robust two-way plugin architecture:
   - Built-in and custom "ingestion" apps that can connect to and ingest knowledge from any platform, knowledge base, website, or API:
     - Slack
