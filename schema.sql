@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS desk_events(
  created timestamptz DEFAULT now(), detail jsonb NOT NULL);
 CREATE INDEX IF NOT EXISTS desk_timeline ON desk_events(org,id DESC);
 
+ALTER TABLE desk_sessions ADD COLUMN IF NOT EXISTS mcp_admin boolean NOT NULL DEFAULT false;
 ALTER TABLE desk_members ADD COLUMN IF NOT EXISTS profile jsonb NOT NULL DEFAULT '{}';
 ALTER TABLE desk_members ADD COLUMN IF NOT EXISTS suspended boolean NOT NULL DEFAULT false;
 ALTER TABLE desk_docs ADD COLUMN IF NOT EXISTS metadata jsonb NOT NULL DEFAULT '{}';

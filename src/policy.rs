@@ -186,6 +186,11 @@ pub async fn history(org: &str) -> Result<Vec<V>> {
     .fetch_all(db())
     .await?)
 }
+// A single statement gives the rules and version one PostgreSQL snapshot.
+pub async fn current(org: &str) -> Result<V> {
+    Ok(sqlx::query_scalar("select jsonb_build_object('version', coalesce((select max(id) from desk_versions where org=$1),0), 'rules', coalesce((select jsonb_agg(policy || jsonb_build_object('id',id) order by id desc) from desk_rules where org=$1),'[]'::jsonb))")
+        .bind(org).fetch_one(db()).await?)
+}
 pub async fn change(a: &Actor, action: &str, v: &V) -> Result<()> {
     let org = &a.org;
     let key = v["id"].as_i64().unwrap_or_default();

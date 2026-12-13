@@ -65,14 +65,20 @@ impl Actor {
         self.role == "admin" && self.app == "Deskbook"
     }
     async fn token(&self, app: &str) -> Result<String> {
+        self.issue_token(app, false).await
+    }
+    async fn issue_token(&self, app: &str, mcp_admin: bool) -> Result<String> {
         let token = id() + &id();
-        sqlx::query("insert into desk_sessions(digest,org,email,app) values($1,$2,$3,$4)")
-            .bind(digest(&token))
-            .bind(&self.org)
-            .bind(&self.email)
-            .bind(app)
-            .execute(db())
-            .await?;
+        sqlx::query(
+            "insert into desk_sessions(digest,org,email,app,mcp_admin) values($1,$2,$3,$4,$5)",
+        )
+        .bind(digest(&token))
+        .bind(&self.org)
+        .bind(&self.email)
+        .bind(app)
+        .bind(mcp_admin)
+        .execute(db())
+        .await?;
         Ok(token)
     }
 }
@@ -86,17 +92,16 @@ async fn actor(h: &HeaderMap) -> Result<Actor> {
     actor_for(h, false).await.map(|(a, _)| a)
 }
 async fn actor_for(h: &HeaderMap, mcp: bool) -> Result<(Actor, bool)> {
-    let (org, email, app): (String, String, String) =
-        sqlx::query_as("select org,email,app from desk_sessions where digest=$1 and expires>now()")
-            .bind(digest(bearer(h)?))
-            .fetch_optional(db())
-            .await?
-            .ok_or(AUTH)?;
-    let admin_token = app == "MCP-admin";
+    let (org, email, app, admin_token): (String, String, String, bool) = sqlx::query_as(
+        "select org,email,app,mcp_admin from desk_sessions where digest=$1 and expires>now()",
+    )
+    .bind(digest(bearer(h)?))
+    .fetch_optional(db())
+    .await?
+    .ok_or(AUTH)?;
     if admin_token && !mcp {
         return Err(DENY);
     }
-    let app = if admin_token { "MCP".to_string() } else { app };
     let a = directory::resolve(&org, &email, &app).await?;
     if admin_token && a.role != "admin" {
         return Err(DENY);
@@ -186,6 +191,13 @@ async fn change(
     axum::extract::Path(action): axum::extract::Path<String>,
     Json(v): Json<V>,
 ) -> Result<Json<V>> {
+    if action == "logout" {
+        sqlx::query("delete from desk_sessions where digest=$1")
+            .bind(digest(bearer(&h)?))
+            .execute(db())
+            .await?;
+        return Ok(Json(json!({"ok":true})));
+    }
     let a = actor(&h).await?;
     let key = v["id"]
         .as_i64()
@@ -193,12 +205,6 @@ async fn change(
         .unwrap_or(0);
     match action.as_str() {
         "openrouter-models" if a.admin() => return Ok(Json(install::catalog().await?)),
-        "logout" => {
-            sqlx::query("delete from desk_sessions where digest=$1")
-                .bind(digest(bearer(&h)?))
-                .execute(db())
-                .await?;
-        }
         "query" => return Ok(Json(engine::ask(&a, &v).await?)),
         "trace" if a.can("traces") => {
             let event: V = sqlx::query_scalar("select detail || jsonb_build_object('id',id,'actor',actor,'date',created) from desk_events where org=$1 and id=$2")
@@ -212,7 +218,7 @@ async fn change(
                 if !a.admin() || app != "MCP" {
                     return Err(DENY);
                 }
-                return Ok(Json(json!({"token":a.token("MCP-admin").await?})));
+                return Ok(Json(json!({"token":a.issue_token("MCP", true).await?})));
             }
             if app == "MCP" {
                 if !a.can("chat") {

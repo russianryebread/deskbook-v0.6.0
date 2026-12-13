@@ -220,9 +220,13 @@ pub async fn mcp(h: HeaderMap, Json(v): Json<V>) -> Result<Response> {
         "tools/call" => {
             let name = field(&v["params"], "name");
             let args = &v["params"]["arguments"];
-            let result = match name {
+            if !(name == "ask" && !admin_token || mcp_admin(&a, admin_token) && ["admin_traces", "admin_rules", "admin_simulate", "admin_publish_rule"].contains(&name)) {
+                return Ok(Json(json!({"jsonrpc":"2.0","id":v["id"],"error":{"code":-32601,"message":"Unknown tool"}})).into_response());
+            }
+            let result: Result<V> = async { Ok(match name {
                 "ask" if !admin_token => engine::ask(&a, args).await?,
                 "admin_traces" if mcp_admin(&a, admin_token) => {
+                    if args.get("id").is_some() && !args["id"].as_i64().is_some_and(|id| id > 0) { return Err(BAD); }
                     if let Some(id) = args["id"].as_i64() {
                         let event: V = sqlx::query_scalar("select detail || jsonb_build_object('id',id,'actor',actor,'date',created) from desk_events where org=$1 and id=$2")
                             .bind(&a.org).bind(id).fetch_optional(db()).await?.ok_or(Error(404, "Trace not found"))?;
@@ -233,22 +237,49 @@ pub async fn mcp(h: HeaderMap, Json(v): Json<V>) -> Result<Response> {
                         json!(events)
                     }
                 }
-                "admin_rules" if mcp_admin(&a, admin_token) => json!({"rules":engine::rules(&a.org).await?,"versions":policy::history(&a.org).await?}),
+                "admin_rules" if mcp_admin(&a, admin_token) => policy::current(&a.org).await?,
                 "admin_simulate" if mcp_admin(&a, admin_token) => engine::simulate(&a.org, args).await?,
                 "admin_publish_rule" if mcp_admin(&a, admin_token) => {
                     // Require a version to prevent silently overwriting another administrator's changes.
-                    if args["version"].as_i64().is_none() { return Err(BAD); }
+                    validate_publish(args)?;
                     policy::change(&a, "rules", args).await?;
-                    json!({"ok":true,"rules":engine::rules(&a.org).await?,"versions":policy::history(&a.org).await?})
+                    policy::current(&a.org).await?
                 }
-                _ => return Ok(Json(json!({"jsonrpc":"2.0","id":v["id"],"error":{"code":-32601,"message":"Unknown tool"}})).into_response()),
-            };
-            json!({"content":[{"type":"text","text":result.to_string()}]})
+                _ => unreachable!(),
+            }) }.await;
+            match result {
+                Ok(value) => json!({"content":[{"type":"text","text":value.to_string()}]}),
+                Err(e) => json!({"isError":true,"content":[{"type":"text","text":e.1}]}),
+            }
         }
         _ => return Ok(Json(json!({"jsonrpc":"2.0","id":v["id"],"error":{"code":-32601,"message":"Unknown method"}})).into_response()),
     };
     Ok(Json(json!({"jsonrpc":"2.0","id":v["id"],"result":result})).into_response())
 }
+fn validate_publish(args: &V) -> Result<()> {
+    if !args["version"].as_i64().is_some_and(|v| v >= 0)
+        || (args.get("id").is_some() && !args["id"].as_i64().is_some_and(|id| id > 0))
+    {
+        return Err(BAD);
+    }
+    Ok(())
+}
+
+#[test]
+fn publish_requires_valid_identifiers() {
+    assert!(validate_publish(&json!({"version":0})).is_ok());
+    assert!(validate_publish(&json!({"version":1,"id":1})).is_ok());
+    for args in [
+        json!({}),
+        json!({"version":-1}),
+        json!({"version":"1"}),
+        json!({"version":1,"id":0}),
+        json!({"version":1,"id":"2"}),
+    ] {
+        assert!(validate_publish(&args).is_err());
+    }
+}
+
 // MCP identities are installation-scoped, so Actor::admin (which is for the
 // Deskbook UI) must not be used here. actor() resolves the current member role
 // on every request, including suspension and installation eligibility.
@@ -267,7 +298,7 @@ fn mcp_tools(a: &Actor, admin_token: bool) -> Vec<V> {
     if mcp_admin(a, admin_token) {
         tools.extend([
             json!({"name":"admin_traces","description":"List the 100 most recent query summaries, or provide id to inspect a full trace including retrieval decisions and context.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"}}}}),
-            json!({"name":"admin_rules","description":"List governance rules and version history. Use the latest version id when publishing a rule (0 if no versions exist).","inputSchema":{"type":"object","properties":{}}}),
+            json!({"name":"admin_rules","description":"List current governance rules and version. Use that version when publishing a rule.","inputSchema":{"type":"object","properties":{}}}),
             json!({"name":"admin_simulate","description":"Preview retrieval and governance decisions for an active member and app; optionally test a draft rule. Use email Guest for anonymous Chatbot.","inputSchema":{"type":"object","properties":{"email":{"type":"string"},"app":{"type":"string"},"query":{"type":"string"},"draft":{"type":"object"}},"required":["email","app","query"]}}),
             json!({"name":"admin_publish_rule","description":"Create or update a governance rule. Supply the current version from admin_rules; id identifies an existing rule. Conditions and children use the same format as governance rules.","inputSchema":{"type":"object","properties":{"version":{"type":"integer"},"id":{"type":"integer"},"name":{"type":"string"},"role":{"type":"string"},"source":{"type":"string"},"app":{"type":"string"},"contains":{"type":"string"},"effect":{"type":"string","enum":["allow","deny"]},"when":{"type":"object"},"children":{"type":"array","items":{"type":"object"}}},"required":["version","name","role","source","app","effect"]}}),
         ]);
